@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import unicodedata
 import uuid
 
 VM_IDS = ("gold", "gold-backup", "gold-fresh")
@@ -33,15 +34,22 @@ MANAGER_INSTALL_DIR = HOST_HOME / "Applications/Gold VM Manager.app"
 MANAGER_EXTRA_DIRS = (HOST_HOME / "Applications/GoldVMManager",
                       HOST_HOME / "Applications/Gold VM 管理器.app")
 # Inside ~/Library only these cloud-document roots may hold shareable project
-# folders, and only strictly below the root itself.
-CLOUD_DOCUMENT_ROOTS = ("Library/Mobile Documents", "Library/CloudStorage")
+# folders: (home-relative root, minimum number of extra components below it).
+# iCloud Drive needs a folder inside it (not the whole drive, nor other apps'
+# containers); CloudStorage needs a folder inside a provider (not a whole provider).
+CLOUD_DOCUMENT_ROOTS = (("Library/Mobile Documents/com~apple~CloudDocs", 1),
+                        ("Library/CloudStorage", 2))
 NETWORK_CONTROLLER_DIRS = tuple(HOST_HOME / "Applications" / name for name in (
     "GoldNetwork", "GoldBackupNetwork", "GoldFreshNetwork"))
 # Exact roots differ from entire sensitive subtrees: /Users and home must not
 # forbid every dedicated project directory below them.
 PROTECTED_ROOTS = (Path("/"), Path("/Users"), Path("/Library"),
                    Path("/System"), Path("/Applications"))
-PROTECTED_SUBTREES = (Path("/Library"), Path("/System"), Path("/Applications"))
+# Host tool directories (often user-owned, e.g. /opt/homebrew, /usr/local) are
+# protected so a guest cannot plant programs the host later runs. /private and
+# /tmp are intentionally not listed.
+PROTECTED_SUBTREES = (Path("/Library"), Path("/System"), Path("/Applications"),
+                      Path("/opt"), Path("/usr"), Path("/bin"), Path("/sbin"))
 MAX_SHARES = 16
 MAX_JSON_BYTES = 1024 * 1024
 LAST_LAUNCH_NAME = "shares.last-start.json"
@@ -100,20 +108,34 @@ def _no_symlink_components(path, missing_ok=False):
     return True
 
 
+def _fold(part):
+    # APFS is case- and normalization-insensitive by default; compare components
+    # the way it does. Canonical caseless form: NFD(casefold(NFD(x))).
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", part).casefold())
+
+
+def _key(path):
+    """Normalized component tuple of an absolute path (never a raw string prefix)."""
+    return tuple(_fold(part) for part in Path(os.path.normpath(str(path))).parts)
+
+
 def _is_within(path, root):
-    return path == root or root in path.parents
+    path_key = path if type(path) is tuple else _key(path)
+    root_key = root if type(root) is tuple else _key(root)
+    return path_key[:len(root_key)] == root_key
 
 
 def _protected_paths():
+    """Normalized keys; computed at call time so patched constants apply."""
     home = Path(HOST_HOME)
-    roots = {Path(os.path.normpath(str(p))) for p in PROTECTED_ROOTS}
-    roots.add(home)
+    roots = {_key(p) for p in PROTECTED_ROOTS}
+    roots.add(_key(home))
     trees = list(PROTECTED_SUBTREES) + list(NETWORK_CONTROLLER_DIRS) + list(MANAGER_EXTRA_DIRS)
     trees += [home / ".ssh", home / ".tart", home / "Library/Keychains",
-              home / "Applications/tart.app",
+              home / "Applications", home / "Applications/tart.app",
               Path(STATE_DIR), Path(CONFIG_PATH).parent, Path(MANAGER_SOURCE_DIR),
               Path(MANAGER_INSTALL_DIR)]
-    return roots, [Path(os.path.normpath(str(p))) for p in trees]
+    return roots, [_key(p) for p in trees]
 
 
 def _host_private_location(path):
@@ -123,17 +145,18 @@ def _host_private_location(path):
     Preferences) or of a home dot-directory (shell/tool configs, credentials)
     lets guest software plant code that the host user later runs.
     """
-    home = Path(os.path.normpath(str(HOST_HOME)))
-    if path == home or home not in path.parents:
+    home = _key(HOST_HOME)
+    path = path if type(path) is tuple else _key(path)
+    if len(path) <= len(home) or not _is_within(path, home):
         return False
-    relative = path.relative_to(home).parts
+    relative = path[len(home):]
     if relative[0].startswith("."):
         return True
-    if relative[0] != "Library":
+    if relative[0] != _fold("Library"):
         return False
-    for root in CLOUD_DOCUMENT_ROOTS:
-        parts = Path(root).parts
-        if relative[:len(parts)] == parts and len(relative) > len(parts):
+    for root, minimum_extra in CLOUD_DOCUMENT_ROOTS:
+        parts = tuple(_fold(part) for part in Path(root).parts)
+        if relative[:len(parts)] == parts and len(relative) >= len(parts) + minimum_extra:
             return False
     return True
 
@@ -153,11 +176,15 @@ def _share_directory(value):
     if info.st_uid != os.getuid():
         _fail("directory_owner", "共享目录必须属于当前宿主用户")
     roots, trees = _protected_paths()
-    # Reject ancestors too: sharing a parent exposes its protected descendants.
-    if (path in roots or _host_private_location(path)
-            or any(_is_within(path, p) or _is_within(p, path) for p in trees)):
-        _fail("protected_directory", "不能共享系统、密钥、~/Library、家目录下的隐藏配置目录、虚拟机或管理控制目录及其上级目录；"
-                                     "iCloud 云盘或 CloudStorage 内的项目子目录除外")
+    # Compare normalized components (case- and Unicode-insensitive) and check
+    # both the given and the resolved spelling. Reject ancestors too: sharing a
+    # parent exposes its protected descendants.
+    for key in {_key(path), _key(canonical)}:
+        if (key in roots or _host_private_location(key)
+                or any(_is_within(key, p) or _is_within(p, key) for p in trees)):
+            _fail("protected_directory", "不能共享系统、宿主工具（/usr、/opt、/bin、/sbin、~/Applications）、密钥、~/Library、"
+                                         "家目录下的隐藏配置目录、虚拟机或管理控制目录及其上级目录；"
+                                         "iCloud 云盘或云存储服务内的项目子目录除外")
     return str(canonical)
 
 

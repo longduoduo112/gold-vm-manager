@@ -14,6 +14,8 @@ SOURCE = Path(__file__).resolve().parents[1] / "runtime_shares.py"
 spec = importlib.util.spec_from_file_location("isolated_runtime_shares", str(SOURCE))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
+# Unpatched defaults, captured before any test patches the module constants.
+DEFAULT_PROTECTED_SUBTREES = m.PROTECTED_SUBTREES
 
 
 class RuntimeSharesTests(unittest.TestCase):
@@ -135,6 +137,105 @@ class RuntimeSharesTests(unittest.TestCase):
             with self.subTest(relative=relative):
                 path = self.make_dir(relative)
                 self.assertEqual(m.validate_shares([self.share(path=str(path))])[0]["path"], str(path))
+
+    def make_abs(self, path):
+        # Only fixtures below the test's private temporary root are created.
+        self.assertTrue(m._is_within(path, self.root))
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        path.chmod(0o700)
+        return path
+
+    def assert_protected(self, path):
+        with self.assertRaises(m.ShareValidationError) as raised:
+            m.validate_shares([self.share(path=str(path))])
+        self.assertEqual(raised.exception.code, "protected_directory")
+
+    def test_case_variants_of_protected_paths_denied(self):
+        # APFS is case-insensitive: these name the same protected directories.
+        for path in (self.home / "library", self.home / "LIBRARY", self.home / "library/LaunchAgents",
+                     self.home / "LiBrArY/Preferences", self.home / "Library/KEYCHAINS",
+                     self.home / ".SSH", self.home / ".Ssh/keys", self.home / ".TART",
+                     self.home / ".tArT/vms", self.home / "MANAGER-STATE",
+                     self.home / "applications/goldnetwork",
+                     self.root / "HOME", self.root / "Home/.ssh", self.root / "HOME/.Tart",
+                     self.root / "hOmE/library/LaunchAgents", self.root / "HOME/PROJECTS",
+                     self.root / "SYSTEM-PROTECTED", self.root / "System-Protected/child"):
+            with self.subTest(path=path):
+                self.assert_protected(self.make_abs(path))
+        # An ordinary project below a case variant of home is still a project.
+        ok = self.make_abs(self.root / "HOME/projects/other-case")
+        self.assertEqual(m.validate_shares([self.share(path=str(ok))])[0]["path"], str(ok))
+
+    def test_unicode_normalization_variants_of_protected_paths_denied(self):
+        nfc, nfd = "höme", "höme"
+        tree_nfc, tree_nfd = "système", "système"
+        for home_form, probe_form, tree_form, probe_tree in ((nfc, nfd, tree_nfc, tree_nfd),
+                                                             (nfd, nfc, tree_nfd, tree_nfc)):
+            home = self.make_abs(self.root / "u" / home_form)
+            probe = self.root / "u" / probe_form
+            subtree = self.make_abs(self.root / "t" / tree_form)
+            with patch.multiple(m, HOST_HOME=home, PROTECTED_ROOTS=(Path("/"), home),
+                                PROTECTED_SUBTREES=(subtree,)):
+                for path in (probe, probe / "Library", probe / "LIBRARY/LaunchAgents",
+                             probe / ".ssh", probe / ".SSH", probe / ".tart", probe / ".Tart",
+                             probe / "Library/Keychains",
+                             self.root / "t" / probe_tree, self.root / "t" / probe_tree / "child",
+                             self.root / "t" / probe_tree.upper()):
+                    with self.subTest(home=ascii(home_form), path=ascii(str(path))):
+                        self.assert_protected(self.make_abs(path))
+                ok = self.make_abs(probe / "projects" / "demo")
+                self.assertEqual(m.validate_shares([self.share(path=str(ok))])[0]["path"], str(ok))
+
+    def test_cloud_document_roots_containers_and_providers_denied(self):
+        for relative in ("Library/Mobile Documents/com~apple~CloudDocs",
+                         "Library/Mobile Documents/COM~APPLE~CLOUDDOCS",
+                         "library/mobile documents/com~apple~clouddocs",
+                         "Library/Mobile Documents/com~apple~Pages",
+                         "Library/Mobile Documents/com~apple~Pages/Documents",
+                         "Library/Mobile Documents/iCloud~com~example~app/Documents/project",
+                         "Library/CloudStorage/GoogleDrive-user@example.com",
+                         "Library/CloudStorage/Dropbox", "LIBRARY/CLOUDSTORAGE/Dropbox",
+                         "Library/Containers/project"):
+            with self.subTest(relative=relative):
+                self.assert_protected(self.make_dir(relative))
+
+    def test_cloud_document_project_folders_inside_roots_allowed(self):
+        for relative in ("Library/Mobile Documents/com~apple~CloudDocs/Projects/demo",
+                         "Library/Mobile Documents/com~apple~CloudDocs/project",
+                         "library/Mobile Documents/com~apple~clouddocs/case-project",
+                         "Library/CloudStorage/GoogleDrive-user@example.com/My Drive/project",
+                         "Library/CloudStorage/Dropbox/project"):
+            with self.subTest(relative=relative):
+                path = self.make_dir(relative)
+                self.assertEqual(m.validate_shares([self.share(path=str(path))])[0]["path"], str(path))
+
+    def test_default_subtrees_cover_host_tool_directories_without_touching_them(self):
+        # Pure key comparison; the real system directories are never accessed.
+        with patch.object(m, "PROTECTED_SUBTREES", DEFAULT_PROTECTED_SUBTREES):
+            roots, trees = m._protected_paths()
+        for value in ("/opt", "/opt/homebrew", "/opt/homebrew/bin", "/usr", "/usr/local",
+                      "/usr/local/bin", "/USR/Local", "/bin", "/sbin", "/OPT/HomeBrew",
+                      str(self.home / "Applications"), str(self.home / "Applications/Tools.app"),
+                      str(self.home / "APPLICATIONS/tools")):
+            with self.subTest(path=value):
+                self.assertTrue(any(m._is_within(Path(value), t) for t in trees))
+        for value in ("/private/tmp/project", "/tmp/project", "/private/var/folders/x"):
+            with self.subTest(path=value):
+                self.assertFalse(any(m._is_within(Path(value), t) for t in trees))
+
+    def test_host_tool_directories_and_user_applications_denied(self):
+        system = self.root / "hostsys"
+        mapped = tuple(system / p.relative_to("/") for p in DEFAULT_PROTECTED_SUBTREES)
+        with patch.object(m, "PROTECTED_SUBTREES", mapped):
+            for path in (system / "opt", system / "opt/homebrew", system / "opt/homebrew/bin",
+                         system / "usr", system / "usr/local", system / "usr/local/bin",
+                         system / "bin", system / "sbin", system / "OPT/homebrew",
+                         system / "Usr/Local", system,
+                         self.home / "Applications", self.home / "Applications/Tools",
+                         self.home / "Applications/Some Tool.app", self.home / "applications/tool"):
+                with self.subTest(path=path):
+                    self.assert_protected(self.make_abs(path))
+            self.assertEqual(m.validate_shares([self.share()])[0]["path"], str(self.project))
 
     def test_missing_id_generated_but_persisted_config_requires_id(self):
         s = self.share()
