@@ -629,7 +629,8 @@ class HostToolFixtures(unittest.TestCase):
         build.mkdir(mode=0o700)
         self.no_run.side_effect = None
         self.no_run.return_value = SimpleNamespace(returncode=-5, stdout=b'', stderr=b'fixture native startup trap')
-        with self.assertRaisesRegex(tools.HostToolError, '^native-tool-rejected$') as caught:
+        with mock.patch.object(tools.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(self.root / 'os-home'))), \
+             self.assertRaisesRegex(tools.HostToolError, '^native-tool-rejected$') as caught:
             REAL_TOOL(['/usr/bin/xcrun', 'swiftc', '--version'], build_directory=build)
         error = caught.exception
         self.assertEqual(error.returncode, -5)

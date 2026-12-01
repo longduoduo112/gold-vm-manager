@@ -1280,6 +1280,7 @@ class BuildInstallersTests(unittest.TestCase):
         with mock.patch('guest_app_artifacts._tree_snapshot', side_effect=lambda app, manifest: self.tree(app)):
             return oneclick.build_installers(self.target, self.materials, self.config)
 
+    @unittest.skipUnless(os.path.isfile('/usr/bin/ditto'), 'macOS ditto is not available')
     def test_folder_holds_verified_copies_profile_and_note_readable_by_the_guest(self):
         self.assertEqual(self.build(), self.target)
         self.verify.assert_called_once()
@@ -1327,6 +1328,7 @@ class BuildInstallersTests(unittest.TestCase):
         load.assert_called_once_with(agent.receipt_path)
         return result, propagate
 
+    @unittest.skipUnless(os.path.isfile('/usr/bin/ditto'), 'macOS ditto is not available')
     def test_clipboard_folder_holds_the_verified_agent_installer_script_and_note(self):
         agent = self.agent_fixture()
         result, propagate = self.build_with_agent(agent)
@@ -1367,6 +1369,7 @@ class BuildInstallersTests(unittest.TestCase):
         self.assertLess(readme.index('拖进「应用程序」'), readme.index('安装剪贴板共享.command'))
         self.assertLess(readme.index('安装剪贴板共享.command'), readme.index('Clash Verge。macOS'))
 
+    @unittest.skipUnless(os.path.isfile('/usr/bin/ditto'), 'macOS ditto is not available')
     def test_changed_agent_or_lost_quarantine_stops_before_the_folder_is_finished(self):
         agent = self.agent_fixture()
         changed = SimpleNamespace(**dict(vars(agent), executable_sha256='0' * 64))
@@ -1384,6 +1387,7 @@ class BuildInstallersTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(oneclick.OneClickError):
                 oneclick.clipboard_script(bad)
 
+    @unittest.skipUnless(os.path.isfile('/usr/bin/ditto'), 'macOS ditto is not available')
     def test_copy_mismatch_or_lost_quarantine_stops(self):
         real = self.verified
         self.verify.side_effect = lambda materials: tuple(

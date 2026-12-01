@@ -84,9 +84,11 @@ class YamlTests(unittest.TestCase):
         path.chmod(0o600)
         return p._safe_yaml(path)
 
+    @unittest.skipUnless(os.path.isfile('/usr/bin/ruby'), 'System Ruby is not available')
     def test_ruby_safe_load_supports_plain_yaml(self):
         self.assertEqual(self.yaml('a: 1\nb: [true, text]\n'), {'a': 1, 'b': [True, 'text']})
 
+    @unittest.skipUnless(os.path.isfile('/usr/bin/ruby'), 'System Ruby is not available')
     def test_alias_duplicate_and_object_tags_rejected_without_payload(self):
         for text in ('a: &a [1]\nb: *a\n', 'a: first\na: ' + SECRET,
                      '--- !ruby/object:Object\nx: ' + SECRET, 'a: [invalid ' + SECRET):
