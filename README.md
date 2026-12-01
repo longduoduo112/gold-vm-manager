@@ -120,6 +120,6 @@
 
 ## 微信交流群
 
-**[加入 Gold VM 微信交流群](https://weixin.qq.com/g/AQYAAMoC6cPVM_wJbKwTY4TAaGCjDxIoHfW81qVt9QjcPD3nTesOm66syMumSJMb)** · 用微信扫一扫；手机上可长按识别。群邀请有有效期。
+**[加入 Glod_VM 交流群 4](https://weixin.qq.com/g/AQYAAPf4RetqvfmC_PFeoetvISRRU4Y-B1BZlwG-dyrykaI4CneEduPdU73JP6Kr)** · 用微信扫一扫；手机上可长按识别。二维码注明 12 月 8 日前有效。
 
-<a href="docs/media/wechat-group.png?raw=true"><img src="docs/media/wechat-group.png" width="180" alt="Gold VM 微信交流群二维码，点开放大"></a>
+<a href="docs/media/wechat-group.png?raw=true"><img src="docs/media/wechat-group.png" width="300" alt="Glod_VM 交流群 4 二维码，点开放大"></a>
