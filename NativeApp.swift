@@ -5,7 +5,7 @@ import ApplicationServices
 import CoreGraphics
 
 @MainActor
-final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler {
+final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
     var window: NSWindow!
     var web: WKWebView!
     var placeholder: NSTextField!
@@ -37,6 +37,7 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         window.title = "Gold VM Manager · 本机虚拟机与共享目录"; window.minSize = NSSize(width:900,height:650); window.center()
         let config = WKWebViewConfiguration()
         config.userContentController.add(self,name:"startGuestInitialization")
+        config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "openGitHubLogin")
         web = WKWebView(frame:window.contentView!.bounds,configuration:config)
         web.autoresizingMask = [.width,.height]; web.navigationDelegate = self
         window.contentView!.addSubview(web)
@@ -82,6 +83,21 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
     func webView(_ webView: WKWebView,decidePolicyFor navigationAction: WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void) {
         guard let u = navigationAction.request.url,u.scheme == "http",u.host == "127.0.0.1",u.port == 18765 else { decisionHandler(.cancel);return }
         decisionHandler(.allow)
+    }
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        guard message.name == "openGitHubLogin", message.frameInfo.isMainFrame,
+              let origin = message.frameInfo.request.url,
+              origin.scheme == "http", origin.host == "127.0.0.1", origin.port == 18765,
+              let body = message.body as? [String: Any], body.isEmpty else {
+            replyHandler(nil, "请求来源无效"); return
+        }
+        // Fixed GitHub device-login page only. Never forward the local bearer
+        // token, accept an arbitrary destination, or load GitHub in our WebView.
+        let opened = NSWorkspace.shared.open(URL(string: "https://github.com/login/device")!)
+        replyHandler(opened, nil)
     }
 
     private func ownedJSON(_ url: URL) throws -> [String:Any] {

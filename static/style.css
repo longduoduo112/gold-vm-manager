@@ -1913,3 +1913,38 @@ button:disabled,
     transition: none !important;
   }
 }
+
+/* Optional support prompt: slow color changes, no flashing or layout motion. */
+.project-star {
+  flex: 0 0 auto;
+  width: 100%;
+  min-height: 42px;
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid #d5aa4d;
+  border-radius: 10px;
+  background: #fff5d9;
+  color: #694800;
+  font-size: 13px;
+  font-weight: 600;
+  animation: project-star-reminder 6s ease-in-out infinite;
+}
+.project-star:hover { box-shadow: 0 2px 8px #c99d3f26; }
+.project-star[data-state="waiting"] {
+  animation: none;
+  background: #eef5ff;
+  border-color: #89afe2;
+  color: #17599b;
+}
+@keyframes project-star-reminder {
+  0%, 100% { background-color: #fff5d9; border-color: #d5aa4d; color: #694800; }
+  50% { background-color: #edf4ff; border-color: #8eafe0; color: #245388; }
+}
+.project-star-dialog { max-width: 480px; }
+.project-star-code-panel { padding: 18px; border-radius: 12px; background: var(--canvas); text-align: center; }
+.project-star-code-panel p { margin: 0 0 10px; color: var(--muted); }
+.project-star-code { display: block; margin-bottom: 18px; font: 650 28px ui-monospace, monospace; letter-spacing: 3px; user-select: all; }
+.project-star-code-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; }
+.project-star-code-actions a { text-decoration: none; }
+@media (max-width: 700px) { .project-star { width: auto; margin: 8px 0; align-self: flex-start; } }
+@media (prefers-reduced-motion: reduce) { .project-star { animation: none; } }

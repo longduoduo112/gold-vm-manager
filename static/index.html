@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/preinstall.css">
   <script src="/preinstall.js" defer></script>
+  <script src="/github-star.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -21,6 +22,7 @@
       <div class="nav-label">虚拟机 <span id="vm-total">04</span></div>
       <nav id="vm-navigation" class="vm-navigation" aria-label="选择虚拟机"></nav>
       <div class="sidebar-note"><span class="local-icon" aria-hidden="true">⌘</span><strong>你的 Mac，你的边界。</strong><p>所有操作仅在本机执行。<br>目录共享由你明确授权。</p></div>
+      <button id="project-star" class="project-star" type="button" hidden aria-haspopup="dialog" aria-controls="project-star-dialog"><span aria-hidden="true">☆</span> Star 支持项目</button>
       <div class="sidebar-bottom"><span id="connection-indicator" class="connection-dot"></span><span id="connection-label">正在连接本机</span><button id="connection-settings" class="icon-button" type="button" aria-label="配置访问令牌" title="配置访问令牌">⚙</button></div>
     </aside>
     <main id="main" class="main" tabindex="-1">
@@ -50,6 +52,17 @@
       <footer class="page-footer"><span>GOLD / LOCAL COMPUTING, CONSIDERED.</span><span>共享目录只在下次冷启动时应用；恢复不会更新挂载。</span></footer>
     </main>
   </div>
+  <dialog id="project-star-dialog" class="modal confirm-modal project-star-dialog" aria-labelledby="project-star-title" aria-describedby="project-star-description">
+    <div class="modal-heading"><h2 id="project-star-title">用 Star 支持 Gold VM</h2><button id="project-star-close" class="icon-button" type="button" aria-label="关闭 Star 对话框">×</button></div>
+    <p id="project-star-description" class="modal-description">在 GitHub 登录并授权后，App 会用你的账号为 <strong>wbw20000/gold-vm-manager</strong> 点 Star。成功后不再显示提醒。</p>
+    <div id="project-star-code-panel" class="project-star-code-panel" hidden>
+      <p>在 GitHub 输入此授权码</p>
+      <output id="project-star-code" class="project-star-code" aria-label="GitHub 授权码"></output>
+      <div class="project-star-code-actions"><button id="project-star-copy" class="button button-secondary" type="button">复制授权码</button><a id="project-star-login" class="button button-primary" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer">前往 GitHub 授权 ↗</a></div>
+    </div>
+    <p id="project-star-status" class="form-note" role="status" aria-live="polite">授权仅用于本次 Star，App 不保存 GitHub 登录凭据。</p>
+    <div class="modal-footer"><button id="project-star-cancel" class="button button-secondary" type="button">暂不支持</button><button id="project-star-start" class="button button-primary" type="button">登录授权并 Star</button></div>
+  </dialog>
   <dialog id="build-dialog" class="modal share-modal" aria-labelledby="build-title">
     <form id="build-form" novalidate>
       <div class="modal-heading"><div><div class="eyebrow">A CLEAN START</div><h2 id="build-title">新建 VM</h2></div><button class="icon-button dialog-close" type="button" aria-label="关闭对话框">×</button></div>

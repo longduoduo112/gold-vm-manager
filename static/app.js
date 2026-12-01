@@ -6,6 +6,7 @@
   let buildBusy = false;
   let preinstallBusy = false;
   let preinstallUI = null;
+  let projectStarUI = null;
   const TOKEN_KEY = 'gold-vm-manager-token';
   const STATE_LABELS = { running: '运行中', stopped: '已关机', suspended: '已暂停', missing: '未找到' };
   const ACTION_LABELS = { start: '启动', 'recovery-start': '恢复模式启动', pause: '暂停', shutdown: '正常关机', 'force-stop': '强制停止', 'discard-state': '丢弃暂停状态', focus: '打开窗口', 'finish-first-setup': '标记首次设置完成' };
@@ -396,6 +397,7 @@
         VM_IDS = result.vms.map((v) => v.id);
         if (!VM_IDS.includes(selectedVM)) selectedVM = VM_IDS[0] || '';
         connected = true;
+        projectStarUI?.refresh();
         lastError = '';
         $('last-sync').textContent = `同步于 ${new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}`;
         render();
@@ -1123,6 +1125,7 @@
   $('share-dialog').addEventListener('close', () => { shareContext = null; });
   $('confirm-dialog').addEventListener('close', () => { confirmContext = null; });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  projectStarUI = window.GoldProjectStar?.mount({ document, api, toast });
   render();
   refresh();
   setInterval(() => { if (!document.hidden) refresh(); }, 3000);

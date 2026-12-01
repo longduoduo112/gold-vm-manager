@@ -1293,7 +1293,7 @@ class HTTPSecurityTests(unittest.TestCase):
         self.assertEqual(self.fake.calls,[('ipsw',{})])
 
     def test_static_assets_and_security_headers_integrate_with_frontend(self):
-        for path, content_type in (('/', 'text/html'), ('/index.html', 'text/html'), ('/app.js', 'text/javascript'), ('/style.css', 'text/css'), ('/preinstall.js', 'text/javascript'), ('/preinstall.css', 'text/css')):
+        for path, content_type in (('/', 'text/html'), ('/index.html', 'text/html'), ('/app.js', 'text/javascript'), ('/style.css', 'text/css'), ('/preinstall.js', 'text/javascript'), ('/preinstall.css', 'text/css'), ('/github-star.js', 'text/javascript')):
             with self.subTest(path=path):
                 status, raw, headers = self.request(path)
                 self.assertEqual(status, 200)
@@ -1311,6 +1311,30 @@ class HTTPSecurityTests(unittest.TestCase):
         self.assertEqual(self.request('/api/reveal-directory', 'POST', {'vm': 'gold', 'share_id': 'project-1'}, self.mutation_headers())[0], 200)
         self.assertEqual(self.fake.calls[0], ('pick', {'vm': 'gold'}))
         self.assertEqual(self.fake.calls[1][0], 'reveal')
+
+    def test_star_endpoints_require_local_auth_and_origin_before_dispatch(self):
+        for operation in ('start', 'poll', 'cancel'):
+            route = '/api/project-star/' + operation
+            body = {'acknowledge_star': True} if operation == 'start' else {'flow_id': 'fixture'}
+            self.assertEqual(self.request(route, 'POST', body,
+                {'Content-Type': 'application/json', 'Origin': self.origin})[0], 401)
+            self.assertEqual(self.request(route, 'POST', body,
+                {**self.auth(), 'Content-Type': 'application/json'})[0], 403)
+        self.assertEqual(self.request('/api/project-star')[0], 401)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_star_dispatch_and_payload_validation(self):
+        controller = object.__new__(m.Controller)
+        controller.github_star = Mock()
+        controller.github_star.start.return_value = {'ok': True, 'status': 'pending'}
+        for payload in ({}, {'acknowledge_star': False}, {'acknowledge_star': True, 'repository': 'other'}, []):
+            with self.assertRaises(m.AppError): controller.project_star('start', payload)
+        controller.github_star.start.assert_not_called()
+        with patch.object(self.server, 'controller', controller):
+            status, result, _ = self.request('/api/project-star/start', 'POST',
+                {'acknowledge_star': True}, self.mutation_headers())
+        self.assertEqual((status, result['status']), (200, 'pending'))
+        controller.github_star.start.assert_called_once_with()
 
     def test_options_does_not_enable_cors(self):
         status, result, headers = self.request('/api/state', 'OPTIONS', headers={'Origin': 'http://evil.example'})
@@ -1350,6 +1374,22 @@ class BootstrapTests(PrivateFixture):
         for stale in ('1.3.0', '1.5.0'):
             self.response({'ok': True, 'app': {'name': 'Gold VM Manager', 'version': stale}})
             self.assertIsNone(b.running_info(required_version=b.CONTROLLER_VERSION))
+
+    def test_star_build_does_not_silently_reuse_an_older_controller(self):
+        info = self.info()
+        self.kill.side_effect = None
+        identity = {'ok': True, 'app': {'name': 'Gold VM Manager', 'version': m.VERSION}}
+        from contextlib import closing
+        def replies(feature):
+            self.opener.open.side_effect = [closing(io.BytesIO(json.dumps(value).encode()))
+                                           for value in (identity, feature)]
+        replies({'ok': False})
+        self.assertIsNone(b.running_info(required_version=m.VERSION, required_star=True))
+        replies({'ok': True, 'repository': 'wbw20000/gold-vm-manager', 'status': 'idle'})
+        self.assertEqual(b.running_info(required_version=m.VERSION, required_star=True), info)
+        self.assertTrue(self.opener.open.call_args.args[0].full_url.endswith('/api/project-star'))
+        self.popen.assert_not_called()
+        self.run.assert_not_called()
 
     def test_absent_or_unsafe_server_info_does_not_contact_any_process(self):
         self.assertIsNone(b.running_info())

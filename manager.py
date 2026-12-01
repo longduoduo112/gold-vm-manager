@@ -32,6 +32,7 @@ import vm_disk_growth
 import setup_profile
 import oneclick
 import vpn_store
+import github_star
 
 APP = 'gold-vm-manager'
 VERSION = '1.5.3'
@@ -162,6 +163,9 @@ class Controller:
         self.events = deque(maxlen=80)
         self.children = {}
         self.picker_lock = threading.Lock()
+        self.github_star = github_star.StarService(
+            lambda: private_json(STATE_DIR / "github-star.json", {}),
+            lambda receipt: atomic_json(STATE_DIR / "github-star.json", receipt))
         self._cache = None
         self._cache_at = 0.0
         try:
@@ -171,6 +175,24 @@ class Controller:
             # rather than making the native window unable to connect at all.
             if not (self.build_status() or {}).get('recovery_required'):
                 raise
+
+    def project_star(self, operation, payload):
+        expected = {'acknowledge_star'} if operation == 'start' else {'flow_id'}
+        if not isinstance(payload, dict) or set(payload) != expected:
+            raise AppError('Star 请求格式错误')
+        if operation == 'start' and payload['acknowledge_star'] is not True:
+            raise AppError('请确认授权后为本项目点 Star')
+        if operation != 'start' and (not isinstance(payload['flow_id'], str) or len(payload['flow_id']) > 128):
+            raise AppError('授权会话无效')
+        try:
+            if operation == 'start':
+                return self.github_star.start()
+            return getattr(self.github_star, operation)(payload['flow_id'])
+        except github_star.StarError as error:
+            messages = {'not_configured': 'GitHub 授权暂未配置，请稍后重试。',
+                        'flow_not_found': '授权会话已结束，请重新开始。'}
+            raise AppError(messages.get(str(error), '暂时无法连接 GitHub，请稍后重试。'),
+                           'github_star_' + str(error), 503) from None
 
     def bases(self):
         try:
@@ -1052,11 +1074,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {'ok': True, 'app': APP, 'version': VERSION, 'instance': self.server.instance})
             elif path == '/api/state':
                 self._json(200, self.server.controller.state())
+            elif path == '/api/project-star':
+                self._json(200, self.server.controller.github_star.status())
             elif path == '/api/preinstall/capabilities':
                 self._json(200, self.server.controller.preinstall_capabilities())
             elif path == '/api/preinstall/examples':
                 self._json(200, self.server.controller.preinstall_examples())
-            elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css'):
+            elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css', '/github-star.js'):
                 name = 'index.html' if path in ('/', '/index.html') else path[1:]
                 asset = STATIC / name
                 if asset.is_symlink() or asset.resolve() != STATIC.resolve() / name:
@@ -1104,6 +1128,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise AppError('JSON 格式错误') from None
             if path == VPN_VALIDATE_PATH:
                 value = self.server.controller.validate_vpn(payload)
+            elif path in ('/api/project-star/start', '/api/project-star/poll', '/api/project-star/cancel'):
+                value = self.server.controller.project_star(path.rsplit('/', 1)[1], payload)
             elif path == '/api/preinstall/create':
                 value = self.server.controller.create_preinstall(payload)
             elif path == '/api/preinstall/resume':
