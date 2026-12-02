@@ -31,22 +31,25 @@ Zero-Tart, Apple-native `Virtualization.framework` Linux VM engine built alongsi
 - `debian_launcher.py`: Per-VM launcher wiring `gvproxy` + `PacketPolicy` + `GoldDebianVM` + per-boot `cloud-init` seed ISO + Mihomo + VNC/Openbox/tint2/Claude Desktop.
 - `debian_engine.py`: Thread-safe `DebianController` facade used by `manager.py`.
 - `debian_builder.py`: Reproducible CLI builder for the Debian 13 + Claude Desktop golden template.
-- `static/debian.js`, `static/debian.css`: CSP-strict (`script-src 'self'`, in-app `<dialog>` modals, zero `innerHTML`) Debian engine UI panel.
-- `tests/test_debian_engine.py`: Isolated unit, security, package-closure, and HTTP API tests.
+- `static/debian.js`, `static/debian.css`: CSP-strict (`script-src 'self'`, in-app `<dialog>` modals, zero `innerHTML`) Debian engine UI panel including live `<progress>` golden build banner, one-click from-scratch golden build modal, and full VirtioFS shared-folder management modal with explicit write-risk acknowledgement.
+- `tests/test_debian_engine.py`: Isolated unit, security, package-closure, golden-build dispatch/interruption, shares round-trip, and HTTP API tests.
 
 ### Minimally Modified Existing Files
 - `packet_policy.py`: +6/-1 lines (optional `management_ports=(22,)` parameter, default identical to prior behavior).
-- `manager.py`: +51/-2 lines (registers `self.debian` controller and `/api/debian/*` routes + `/debian.js`, `/debian.css`).
+- `manager.py`: +56/-2 lines (registers `self.debian` controller and `/api/debian/*` routes including `/api/debian/golden/build`, plus `/debian.js` and `/debian.css`).
 - `install_app.py`: +4/-3 lines (adds new Python/static/Swift files to package closure).
 - `static/index.html`: +7/-0 lines (loads `/debian.css`, `/debian.js`, and adds `<section id="debian-section">`).
 - `API_CONTRACT.md`: Appends `/api/debian/*` contract documentation.
 
 ## Verification Evidence
 
-- `python3 -B -m unittest discover -s tests -p test_debian_engine.py -v`: **8/8 OK**
+- `python3 -B -m unittest discover -s tests -p test_debian_engine.py -v`: **9/9 OK**
 - `python3 -B -m unittest discover -s tests -p test_protected_launcher.py`: **6/6 OK**
 - `python3 -B -m unittest discover -s tests -p "test_vpn*.py"`: **82/82 OK**
 - `node --check static/debian.js`: **OK**
+- Live Web UI Browser QA (`1440x900` against real `manager.AppServer` on `127.0.0.1:18799`):
+  - **0 console errors**, **0 CSP violations** (`50/50` HTTP 200), **0 horizontal overflow**
+  - Verified readiness bar, live 75% `<progress>` golden build banner, VM card with share chip, `<dialog>` shared-folder modal (including `改为读写` write-risk warning & checkbox), and `<dialog>` create-VM modal.
 - Live Apple Silicon hardware E2E (`GoldDebianVM.swift` + `mihomo v1.19.34` + `gvproxy` + `PacketPolicy` + `debian_launcher.py --network-mode protected --self-test`):
   - Helper compile & sign: `1.31s`
   - Golden template APFS import: `8.2 ms`

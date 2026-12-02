@@ -6,12 +6,14 @@ installs Openbox + TigerVNC + Chromium + tint2 + lxterminal + Noto CJK + officia
 Anthropic signed APT claude-desktop + Claude Code CLI inside an isolated VZ boot,
 and publishes the resulting template to STATE_DIR/debian/golden/ via APFS CoW.
 
+Supports optional --status-file for live JSON progress updates polled by manager.py.
 No import side effects; never touches ~/.tart/vms or host credentials.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
@@ -31,7 +33,41 @@ import managed_registry as registry
 GUEST_MAC = '52:54:00:12:34:5e'
 
 
-def ensure_debian_base_tar(state_dir: Path, *, staged_tar: Path | None = None) -> Path:
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _report_progress(
+    status_file: Path | None,
+    *,
+    job_id: str,
+    phase: str,
+    progress: int,
+    message: str,
+    started_at: str,
+    error: str | None = None,
+) -> None:
+    if status_file is None:
+        return
+    registry.write_private(status_file, {
+        'version': 1,
+        'job_id': job_id,
+        'pid': os.getpid(),
+        'phase': phase,
+        'progress': max(0, min(100, int(progress))),
+        'message': message,
+        'started_at': started_at,
+        'updated_at': _now_iso(),
+        'error': error,
+    })
+
+
+def ensure_debian_base_tar(
+    state_dir: Path,
+    *,
+    staged_tar: Path | None = None,
+    progress_cb=None,
+) -> Path:
     cdir = artifacts.cache_dir(state_dir)
     registry.private_dir(cdir)
     target = cdir / artifacts.DEBIAN_13_IMAGE.filename
@@ -46,6 +82,8 @@ def ensure_debian_base_tar(state_dir: Path, *, staged_tar: Path | None = None) -
 
     if target.is_file() and not target.is_symlink():
         if target.stat().st_size == artifacts.DEBIAN_13_IMAGE.size_bytes and artifacts.sha256_file(target) == artifacts.DEBIAN_13_IMAGE.sha256:
+            if callable(progress_cb):
+                progress_cb('downloading_debian', 25, '已命中本地缓存且 SHA-256 校验通过的 Debian 13 官方镜像')
             return target
 
     fd, tmp_name = tempfile.mkstemp(prefix='.debian13-', suffix='.tar.xz.part', dir=str(cdir))
@@ -56,6 +94,7 @@ def ensure_debian_base_tar(state_dir: Path, *, staged_tar: Path | None = None) -
         with urllib.request.urlopen(req, timeout=300) as resp, tmp_path.open('wb') as out:
             h = hashlib.sha256()
             total = 0
+            last_report = 0.0
             while True:
                 chunk = resp.read(512 * 1024)
                 if not chunk:
@@ -65,6 +104,12 @@ def ensure_debian_base_tar(state_dir: Path, *, staged_tar: Path | None = None) -
                     raise artifacts.DebianArtifactError('debian_size_exceeded', 'Debian 镜像下载体积超出预期')
                 h.update(chunk)
                 out.write(chunk)
+                now = time.monotonic()
+                if callable(progress_cb) and now - last_report >= 1.5:
+                    pct = 5 + int(20 * min(1.0, total / artifacts.DEBIAN_13_IMAGE.size_bytes))
+                    mib = total / (1024 * 1024)
+                    progress_cb('downloading_debian', pct, f'正在下载官方 Debian 13 ARM64 镜像（{mib:.1f} / 209.6 MiB）')
+                    last_report = now
             out.flush()
             os.fsync(out.fileno())
         if total != artifacts.DEBIAN_13_IMAGE.size_bytes or h.hexdigest() != artifacts.DEBIAN_13_IMAGE.sha256:
@@ -103,6 +148,7 @@ Acquire::Retries "5";
 Acquire::http::Timeout "30";
 APTCFG
 
+echo "STEP=gui_deps" > /mnt/gvm-out/step.txt
 apt-get update -y
 apt-get install -y --no-install-recommends \\
   ca-certificates curl gnupg dbus-x11 xauth x11-xserver-utils \\
@@ -110,7 +156,7 @@ apt-get install -y --no-install-recommends \\
   chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\
   libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libasound2t64 libgtk-3-0
 
-# Verify Anthropic official Debian APT signing key fingerprint
+echo "STEP=claude_desktop" > /mnt/gvm-out/step.txt
 mkdir -p /etc/apt/keyrings
 curl -fsSL https://downloads.claude.ai/claude-desktop/apt/gpg.key -o /tmp/anthropic.asc
 FPR="$(gpg --show-keys --with-colons /tmp/anthropic.asc | awk -F: '/^fpr:/ {{print $10; exit}}')"
@@ -135,6 +181,7 @@ REPO
 apt-get update -y
 apt-get install -y claude-desktop
 
+echo "STEP=claude_cli" > /mnt/gvm-out/step.txt
 id -u golduser >/dev/null 2>&1 || useradd -m -s /bin/bash golduser
 su - golduser -c 'curl -fsSL https://claude.ai/install.sh | bash' || true
 
@@ -184,108 +231,148 @@ def build_golden_template(
     staged_tar: Path | None = None,
     disk_gib: int = 16,
     proxy_port: int | None = None,
+    status_file: Path | None = None,
+    job_id: str = 'cli-build',
 ) -> dict:
-    tar_path = ensure_debian_base_tar(state_dir, staged_tar=staged_tar)
-    helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
-    gvproxy_bin = artifacts.locate_gvproxy(state_dir)
-    if gvproxy_bin is None:
-        raise artifacts.DebianArtifactError('gvproxy_missing', '缺少已授权的 gvproxy-darwin 网络后端')
+    started_at = _now_iso()
 
-    work = Path(tempfile.mkdtemp(prefix='gold-deb-builder-', dir='/tmp'))
-    os.chmod(work, 0o700)
+    def report(phase: str, progress: int, message: str, error: str | None = None) -> None:
+        _report_progress(
+            status_file,
+            job_id=job_id,
+            phase=phase,
+            progress=progress,
+            message=message,
+            started_at=started_at,
+            error=error,
+        )
+
     try:
-        disk = work / 'disk.raw'
-        efi = work / 'efi-vars.bin'
-        gvm_out = work / 'out'
-        gvm_out.mkdir(mode=0o700)
-        with tarfile.open(tar_path, 'r:xz') as tf:
-            member = next((m for m in tf.getmembers() if m.name.endswith('disk.raw')), None)
-            if member is None:
-                raise artifacts.DebianArtifactError('missing_disk_raw', 'Debian 镜像归档中未找到 disk.raw')
-            with tf.extractfile(member) as src, disk.open('wb') as dst:
-                shutil.copyfileobj(src, dst, length=1024 * 1024)
-        os.truncate(disk, disk_gib * 1024 ** 3)
-        os.chmod(disk, 0o600)
+        report('downloading_debian', 5, '正在获取并校验官方 Debian 13 ARM64 镜像')
+        tar_path = ensure_debian_base_tar(state_dir, staged_tar=staged_tar, progress_cb=report)
 
-        seed_iso = work / 'seed.iso'
-        _make_builder_seed(seed_iso, proxy_port=proxy_port)
+        report('compiling_engine', 30, '正在编译并签名原生虚拟化引擎 GoldDebianVM')
+        helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
+        gvproxy_bin = artifacts.locate_gvproxy(state_dir)
+        if gvproxy_bin is None:
+            raise artifacts.DebianArtifactError('gvproxy_missing', '缺少已授权的 gvproxy-darwin 网络后端')
 
-        gv_sock, api_sock, client_sock = work / 'gv.sock', work / 'api.sock', work / 'filter.sock'
-        gv_cfg = work / 'gv.yaml'
-        gv_cfg.write_text(
-            'stack:\n'
-            '  subnet: "192.168.127.0/24"\n'
-            '  gatewayIP: "192.168.127.1"\n'
-            '  deviceIP: "192.168.127.2"\n'
-            '  hostIP: "192.168.127.254"\n'
-            '  gatewayMacAddress: "5a:94:ef:e4:0c:dd"\n'
-            '  dhcpStaticLeases:\n'
-            f'    "192.168.127.2": "{GUEST_MAC}"\n',
-            encoding='utf-8',
-        )
-        backend_log = (work / 'gvproxy.log').open('wb')
-        backend = subprocess.Popen(
-            [str(gvproxy_bin), '--config', str(gv_cfg), '--listen-vfkit', f'unixgram://{gv_sock}',
-             '--services', f'unix://{api_sock}', '--mtu', '1500'],
-            stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT, close_fds=True,
-        )
-        child = None
-        host_sock = vm_sock = backend_sock = None
-        sel = selectors.DefaultSelector()
+        work = Path(tempfile.mkdtemp(prefix='gold-deb-builder-', dir='/tmp'))
+        os.chmod(work, 0o700)
         try:
-            deadline = time.monotonic() + 15.0
-            while not gv_sock.exists():
-                if backend.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError('gvproxy failed to start')
-                time.sleep(0.05)
-            backend_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-            backend_sock.bind(str(client_sock))
-            backend_sock.connect(str(gv_sock))
-            host_sock, vm_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
-            backend_sock.send(b'VFKT')
-            backend_sock.setblocking(False)
-            host_sock.setblocking(False)
-            vm_fd = vm_sock.fileno()
-            os.set_inheritable(vm_fd, True)
-            child = subprocess.Popen(
-                [str(helper_bin), '--disk', str(disk), '--seed-iso', str(seed_iso),
-                 '--efi-vars', str(efi), '--mac', GUEST_MAC, '--cpus', '4', '--memory-mib', '4096',
-                 '--net-fd', str(vm_fd), '--serial-log', str(work / 'serial.log'),
-                 '--share', f'gvm-out:{gvm_out}:rw'],
-                pass_fds=(vm_fd,), stdin=subprocess.DEVNULL, close_fds=True,
+            report('extracting_disk', 38, f'正在解压基础磁盘并调整容量至 {disk_gib} GiB')
+            disk = work / 'disk.raw'
+            efi = work / 'efi-vars.bin'
+            gvm_out = work / 'out'
+            gvm_out.mkdir(mode=0o700)
+            with tarfile.open(tar_path, 'r:xz') as tf:
+                member = next((m for m in tf.getmembers() if m.name.endswith('disk.raw')), None)
+                if member is None:
+                    raise artifacts.DebianArtifactError('missing_disk_raw', 'Debian 镜像归档中未找到 disk.raw')
+                with tf.extractfile(member) as src, disk.open('wb') as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+            os.truncate(disk, disk_gib * 1024 ** 3)
+            os.chmod(disk, 0o600)
+
+            seed_iso = work / 'seed.iso'
+            _make_builder_seed(seed_iso, proxy_port=proxy_port)
+
+            gv_sock, api_sock, client_sock = work / 'gv.sock', work / 'api.sock', work / 'filter.sock'
+            gv_cfg = work / 'gv.yaml'
+            gv_cfg.write_text(
+                'stack:\n'
+                '  subnet: "192.168.127.0/24"\n'
+                '  gatewayIP: "192.168.127.1"\n'
+                '  deviceIP: "192.168.127.2"\n'
+                '  hostIP: "192.168.127.254"\n'
+                '  gatewayMacAddress: "5a:94:ef:e4:0c:dd"\n'
+                '  dhcpStaticLeases:\n'
+                f'    "192.168.127.2": "{GUEST_MAC}"\n',
+                encoding='utf-8',
             )
-            vm_sock.close()
-            vm_sock = None
-            sel.register(host_sock, selectors.EVENT_READ, 'from_vm')
-            sel.register(backend_sock, selectors.EVENT_READ, 'from_gv')
-            t_end = time.monotonic() + 1200.0
-            while child.poll() is None and time.monotonic() < t_end:
-                for key, _ in sel.select(timeout=0.05):
-                    data, _, flags, _ = key.fileobj.recvmsg(4096)
-                    if not data or (flags & socket.MSG_TRUNC):
-                        continue
-                    target = backend_sock if key.data == 'from_vm' else host_sock
-                    try:
-                        target.send(data)
-                    except BlockingIOError:
-                        pass
-            if not (gvm_out / 'BUILD_OK').exists():
-                raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建未完成')
-            return artifacts.import_golden_template(state_dir, disk, efi)
+            backend_log = (work / 'gvproxy.log').open('wb')
+            backend = subprocess.Popen(
+                [str(gvproxy_bin), '--config', str(gv_cfg), '--listen-vfkit', f'unixgram://{gv_sock}',
+                 '--services', f'unix://{api_sock}', '--mtu', '1500'],
+                stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT, close_fds=True,
+            )
+            child = None
+            host_sock = vm_sock = backend_sock = None
+            sel = selectors.DefaultSelector()
+            try:
+                deadline = time.monotonic() + 15.0
+                while not gv_sock.exists():
+                    if backend.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError('gvproxy failed to start')
+                    time.sleep(0.05)
+                backend_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                backend_sock.bind(str(client_sock))
+                backend_sock.connect(str(gv_sock))
+                host_sock, vm_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+                backend_sock.send(b'VFKT')
+                backend_sock.setblocking(False)
+                host_sock.setblocking(False)
+                vm_fd = vm_sock.fileno()
+                os.set_inheritable(vm_fd, True)
+                report('installing_desktop_claude', 45, '正在启动隔离 VM 安装桌面环境、Chromium 与官方 Claude Desktop（约 4 分钟）')
+                child = subprocess.Popen(
+                    [str(helper_bin), '--disk', str(disk), '--seed-iso', str(seed_iso),
+                     '--efi-vars', str(efi), '--mac', GUEST_MAC, '--cpus', '4', '--memory-mib', '4096',
+                     '--net-fd', str(vm_fd), '--serial-log', str(work / 'serial.log'),
+                     '--share', f'gvm-out:{gvm_out}:rw'],
+                    pass_fds=(vm_fd,), stdin=subprocess.DEVNULL, close_fds=True,
+                )
+                vm_sock.close()
+                vm_sock = None
+                sel.register(host_sock, selectors.EVENT_READ, 'from_vm')
+                sel.register(backend_sock, selectors.EVENT_READ, 'from_gv')
+                t_end = time.monotonic() + 1200.0
+                last_step = ''
+                while child.poll() is None and time.monotonic() < t_end:
+                    step_file = gvm_out / 'step.txt'
+                    if step_file.is_file():
+                        cur = step_file.read_text(encoding='utf-8', errors='ignore').strip()
+                        if cur != last_step:
+                            last_step = cur
+                            if cur == 'STEP=gui_deps':
+                                report('installing_desktop_claude', 55, '正在安装 Openbox、TigerVNC、tint2 任务栏、Chromium 与中文字体')
+                            elif cur == 'STEP=claude_desktop':
+                                report('installing_desktop_claude', 75, '正在校验 Anthropic GPG 指纹并安装官方 ARM64 Claude Desktop')
+                            elif cur == 'STEP=claude_cli':
+                                report('installing_desktop_claude', 88, '正在安装官方 Claude Code CLI 并清理安装缓存')
+                    for key, _ in sel.select(timeout=0.05):
+                        data, _, flags, _ = key.fileobj.recvmsg(4096)
+                        if not data or (flags & socket.MSG_TRUNC):
+                            continue
+                        target = backend_sock if key.data == 'from_vm' else host_sock
+                        try:
+                            target.send(data)
+                        except BlockingIOError:
+                            pass
+                if not (gvm_out / 'BUILD_OK').exists():
+                    raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建未完成，请检查网络连接或代理端口')
+                report('importing_golden', 95, '正在通过 APFS 写入私有母镜像目录')
+                meta = artifacts.import_golden_template(state_dir, disk, efi)
+                report('completed', 100, f'Debian 13 母镜像已构建完成（实占 {meta["allocated_mib"]} MiB）')
+                return meta
+            finally:
+                sel.close()
+                for s in (host_sock, vm_sock, backend_sock):
+                    if s is not None:
+                        s.close()
+                if child and child.poll() is None:
+                    child.terminate()
+                    child.wait(timeout=10)
+                if backend.poll() is None:
+                    backend.terminate()
+                    backend.wait(timeout=5)
+                backend_log.close()
         finally:
-            sel.close()
-            for s in (host_sock, vm_sock, backend_sock):
-                if s is not None:
-                    s.close()
-            if child and child.poll() is None:
-                child.terminate()
-                child.wait(timeout=10)
-            if backend.poll() is None:
-                backend.terminate()
-                backend.wait(timeout=5)
-            backend_log.close()
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(work, ignore_errors=True)
+    except Exception as exc:
+        msg = str(exc) if isinstance(exc, artifacts.DebianArtifactError) else f'母镜像构建失败：{type(exc).__name__}'
+        report('failed', 0, msg, error=getattr(exc, 'code', type(exc).__name__))
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -295,14 +382,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--debian-tar-xz', type=Path, default=None)
     ap.add_argument('--disk-gib', type=int, default=16)
     ap.add_argument('--proxy-port', type=int, default=None)
+    ap.add_argument('--status-file', type=Path, default=None)
+    ap.add_argument('--job-id', default='cli-build')
     args = ap.parse_args(argv)
-    meta = build_golden_template(
-        args.state_dir,
-        args.source_dir,
-        staged_tar=args.debian_tar_xz,
-        disk_gib=args.disk_gib,
-        proxy_port=args.proxy_port,
-    )
+    try:
+        meta = build_golden_template(
+            args.state_dir,
+            args.source_dir,
+            staged_tar=args.debian_tar_xz,
+            disk_gib=args.disk_gib,
+            proxy_port=args.proxy_port,
+            status_file=args.status_file,
+            job_id=args.job_id,
+        )
+    except Exception as exc:
+        print(f'[debian_builder] Failed: {exc}', file=sys.stderr, flush=True)
+        return 1
     print(meta)
     return 0
 

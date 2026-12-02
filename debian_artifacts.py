@@ -92,6 +92,7 @@ def ensure_helper_binary(source_dir: Path, build_dir: Path) -> Path:
     """
     source_dir = registry.safe_path(Path(source_dir), must_exist=True)
     build_dir = Path(build_dir)
+    registry.private_dir(build_dir.parent)
     registry.private_dir(build_dir)
 
     src = registry.safe_path(source_dir / HELPER_SOURCE, must_exist=True)
@@ -217,6 +218,7 @@ def ensure_mihomo_linux(
     performing network I/O. Network download happens only when allow_download=True.
     """
     cdir = cache_dir(state_dir)
+    registry.private_dir(debian_root(state_dir))
     registry.private_dir(cdir)
     target = cdir / 'mihomo-linux-arm64'
     receipt_path = cdir / 'mihomo-linux-arm64.json'
@@ -331,6 +333,7 @@ def import_golden_template(
         raise DebianArtifactError('invalid_golden_efi', '母镜像 EFI 变量文件无效')
 
     gdir = golden_dir(state_dir)
+    registry.private_dir(debian_root(state_dir))
     registry.private_dir(gdir)
     dst_disk = gdir / 'disk.raw'
     dst_efi = gdir / 'efi-vars.bin'

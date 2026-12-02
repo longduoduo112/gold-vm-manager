@@ -73,8 +73,9 @@ Optional GET /api/health is unauthenticated and returns app/version health witho
 
 Zero-Tart native `Virtualization.framework` engine (`GoldDebianVM.swift` via `VZEFIBootLoader`) with separate private storage under `STATE_DIR/debian/` and `STATE_DIR/debian-registry.json`, leaving `~/.tart/vms` and macOS VMs untouched. All endpoints require the same `Host` / `Origin` / `Bearer` token guards.
 
-- `GET /api/debian/state` returns `{ok:true, engine:{golden_ready,template,helper_ready,gvproxy_ready,mihomo_ready,mihomo_version,debian_version,tart_required:false}, vms:[...]}` without ever returning VNC secrets or VPN credentials.
+- `GET /api/debian/state` returns `{ok:true, engine:{golden_ready,template,helper_ready,gvproxy_ready,mihomo_ready,mihomo_version,debian_version,tart_required:false}, golden_build:{job_id,phase,progress,message,active,error}|null, vms:[...]}` without ever returning VNC secrets or VPN credentials.
 - `POST /api/debian/golden/prepare` accepts `{mode:"import", disk_path, efi_path, label?}` (APFS CoW import of a built golden template) or `{mode:"ensure-tools", download_mihomo?:bool, staged_mihomo_gz?:string}` (compiles & ad-hoc signs `GoldDebianVM.swift` and verifies pinned `mihomo-linux-arm64`).
+- `POST /api/debian/golden/build` returns HTTP 202 and starts a detached `debian_builder.py` worker accepting `{disk_gib?:12..64, proxy_port?:1024..65535, staged_tar?:string}`; live phases and percentage progress are polled via `GET /api/debian/state.golden_build`.
 - `POST /api/debian/vms/create` accepts `{name, cpus?, memory_gib?, vpn_configuration_id?}` and creates a new VM via instant APFS CoW clone with a unique private MAC, unique loopback VNC port (`5910..5999`), and optional claimed `vpn_store` ticket.
 - `POST /api/debian/vms/<name>/vpn` accepts `{vpn_configuration_id}` (requires stopped VM; claims a validated ticket from `POST /api/preinstall/vpn/validate` and stores private Mihomo config + pinned endpoints).
 - `POST /api/debian/vms/<name>/shares` accepts `{shares, acknowledge_write?:bool}` using the exact `runtime_shares.validate_shares` host-path safety rules; mounted in guest via VirtioFS at `/mnt/shared/<name>`.

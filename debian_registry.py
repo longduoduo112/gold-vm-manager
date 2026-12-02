@@ -167,6 +167,8 @@ def create_debian_vm(
                 raise DebianRegistryError('invalid_vpn_ticket', str(exc), 400) from None
 
         vdir = vm_dir(state_dir, vm_id)
+        registry.private_dir(artifacts.debian_root(state_dir))
+        registry.private_dir(vms_root(state_dir))
         registry.private_dir(vdir)
         try:
             artifacts.apfs_clone_file(golden_disk, vdir / 'disk.raw')

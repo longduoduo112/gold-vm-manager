@@ -715,6 +715,9 @@ class Controller:
     def debian_prepare_golden(self, payload):
         return self._debian_call(self.debian.prepare_golden, payload)
 
+    def debian_build_golden(self, payload):
+        return self._debian_call(self.debian.start_golden_build, payload)
+
     def debian_create(self, payload):
         return self._debian_call(self.debian.create_vm, payload, existing_other_names=set(self.bases()))
 
@@ -1178,6 +1181,8 @@ class Handler(BaseHTTPRequestHandler):
                 value = self.server.controller.reveal(payload)
             elif path == '/api/debian/golden/prepare':
                 value = self.server.controller.debian_prepare_golden(payload)
+            elif path == '/api/debian/golden/build':
+                value = self.server.controller.debian_build_golden(payload)
             elif path == '/api/debian/vms/create':
                 value = self.server.controller.debian_create(payload)
             elif path.startswith('/api/debian/vms/'):
@@ -1206,7 +1211,7 @@ class Handler(BaseHTTPRequestHandler):
                     value = self.server.controller.action(vm, payload)
                 else:
                     value = self.server.controller.save_shares(vm, payload)
-            self._json(202 if path.endswith(('/action','/delete')) or path in ('/api/build', '/api/preinstall/create', '/api/preinstall/resume') else 200, value)
+            self._json(202 if path.endswith(('/action','/delete')) or path in ('/api/build', '/api/preinstall/create', '/api/preinstall/resume', '/api/debian/golden/build') else 200, value)
         except AppError as e:
             self.close_connection = True
             self._json(e.status, {'ok': False, 'error': str(e), 'code': e.code})

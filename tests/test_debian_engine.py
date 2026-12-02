@@ -270,10 +270,20 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
     def test_http_routes_auth_and_static_assets(self):
         artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
         ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+        def _wrap(fn):
+            def _inner(*a, **kw):
+                try:
+                    return fn(*a, **kw)
+                except debian_engine.DebianControllerError as exc:
+                    raise manager.AppError(str(exc), exc.code, exc.status) from None
+            return _inner
+
         fake_mgr = type('FakeMgr', (), {
-            'debian_state': lambda _self: ctrl.state(),
-            'debian_create': lambda _self, p: ctrl.create_vm(p),
-            'debian_delete': lambda _self, vm, p: ctrl.delete_vm(vm, p),
+            'debian_state': lambda _self: _wrap(ctrl.state)(),
+            'debian_create': lambda _self, p: _wrap(ctrl.create_vm)(p),
+            'debian_shares': lambda _self, vm, p: _wrap(ctrl.save_shares)(vm, p),
+            'debian_build_golden': lambda _self, p: _wrap(ctrl.start_golden_build)(p),
+            'debian_delete': lambda _self, vm, p: _wrap(ctrl.delete_vm)(vm, p),
         })()
         server = manager.AppServer(('127.0.0.1', 0), fake_mgr, 'secret-token-123', 'inst-1')
         port = server.server_address[1]
@@ -281,45 +291,100 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
         t.start()
         self.addCleanup(lambda: (server.shutdown(), server.server_close()))
 
+        def _http(method, path, body=None, auth=True):
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            try:
+                hdrs = {'Host': f'127.0.0.1:{port}'}
+                if auth:
+                    hdrs['Authorization'] = 'Bearer secret-token-123'
+                raw = None
+                if body is not None:
+                    raw = json.dumps(body).encode('utf-8')
+                    hdrs['Origin'] = f'http://127.0.0.1:{port}'
+                    hdrs['Content-Type'] = 'application/json'
+                    hdrs['Content-Length'] = str(len(raw))
+                c.request(method, path, body=raw, headers=hdrs)
+                r = c.getresponse()
+                return r.status, dict(r.getheaders()), r.read()
+            finally:
+                c.close()
+
         # Unauthenticated GET /api/debian/state -> 401
-        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
-        conn.request('GET', '/api/debian/state', headers={'Host': f'127.0.0.1:{port}'})
-        resp = conn.getresponse()
-        self.assertEqual(resp.status, 401)
-        resp.read()
+        status, _, _ = _http('GET', '/api/debian/state', auth=False)
+        self.assertEqual(status, 401)
 
         # Authenticated GET /api/debian/state -> 200
-        conn.request('GET', '/api/debian/state', headers={
-            'Host': f'127.0.0.1:{port}',
-            'Authorization': 'Bearer secret-token-123',
-        })
-        resp = conn.getresponse()
-        self.assertEqual(resp.status, 200)
-        body = json.loads(resp.read().decode('utf-8'))
+        status, _, raw = _http('GET', '/api/debian/state')
+        self.assertEqual(status, 200)
+        body = json.loads(raw.decode('utf-8'))
         self.assertTrue(body['ok'])
         self.assertTrue(body['engine']['golden_ready'])
+        self.assertIsNone(body['golden_build'])
 
         # Static /debian.js served with CSP header
-        conn.request('GET', '/debian.js', headers={'Host': f'127.0.0.1:{port}'})
-        resp = conn.getresponse()
-        self.assertEqual(resp.status, 200)
-        self.assertIn("script-src 'self'", resp.getheader('Content-Security-Policy', ''))
-        resp.read()
+        status, hdrs, _ = _http('GET', '/debian.js', auth=False)
+        self.assertEqual(status, 200)
+        self.assertIn("script-src 'self'", hdrs.get('Content-Security-Policy', ''))
 
         # Authenticated POST /api/debian/vms/create -> 200
-        payload = json.dumps({'name': 'http-deb-1', 'cpus': 2, 'memory_gib': 4}).encode('utf-8')
-        conn.request('POST', '/api/debian/vms/create', body=payload, headers={
-            'Host': f'127.0.0.1:{port}',
-            'Origin': f'http://127.0.0.1:{port}',
-            'Authorization': 'Bearer secret-token-123',
-            'Content-Type': 'application/json',
-            'Content-Length': str(len(payload)),
-        })
-        resp = conn.getresponse()
-        self.assertEqual(resp.status, 200)
-        created = json.loads(resp.read().decode('utf-8'))
+        status, _, raw = _http('POST', '/api/debian/vms/create', {'name': 'http-deb-1', 'cpus': 2, 'memory_gib': 4})
+        self.assertEqual(status, 200)
+        created = json.loads(raw.decode('utf-8'))
         self.assertEqual(created['vm']['name'], 'http-deb-1')
-        conn.close()
+
+        # POST /api/debian/vms/http-deb-1/shares (rw without ack -> 400, with ack -> 200)
+        status, _, _ = _http('POST', '/api/debian/vms/http-deb-1/shares', {
+            'shares': [{'name': 'work', 'path': str(self.share_dir), 'read_only': False, 'enabled': True}],
+            'acknowledge_write': False,
+        })
+        self.assertEqual(status, 400)
+
+        status, _, raw = _http('POST', '/api/debian/vms/http-deb-1/shares', {
+            'shares': [{'name': 'work', 'path': str(self.share_dir), 'read_only': False, 'enabled': True}],
+            'acknowledge_write': True,
+        })
+        self.assertEqual(status, 200)
+        saved_shares = json.loads(raw.decode('utf-8'))
+        self.assertEqual(saved_shares['shares'][0]['name'], 'work')
+
+        # POST /api/debian/golden/build -> 202 with mocked builder worker & gvproxy
+        gv = self.state_dir / 'tools' / 'gv' / 'gvproxy-darwin'
+        gv.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        gv.write_bytes(b'#!/bin/sh\n')
+        gv.chmod(0o700)
+        fake_proc = type('FakeProc', (), {'pid': os.getpid()})()
+        with patch.object(artifacts, '_has_quarantine', return_value=False), \
+                patch.object(debian_engine.subprocess, 'Popen', return_value=fake_proc) as popen_mock, \
+                patch.object(ctrl, '_builder_alive', return_value=True):
+            status, _, raw = _http('POST', '/api/debian/golden/build', {'disk_gib': 16, 'proxy_port': 7897})
+            self.assertEqual(status, 202)
+            started = json.loads(raw.decode('utf-8'))
+            self.assertEqual(started['job']['phase'], 'queued')
+            self.assertTrue(started['job']['active'])
+            argv = popen_mock.call_args.args[0]
+            self.assertIn('--status-file', argv)
+            self.assertIn('--proxy-port', argv)
+            self.assertIn('7897', argv)
+
+            # Concurrent second build while active -> 409 busy
+            status, _, _ = _http('POST', '/api/debian/golden/build', {'disk_gib': 16, 'proxy_port': 7897})
+            self.assertEqual(status, 409)
+
+        # Once worker is dead, golden_build reports interrupted instead of stuck active
+        with patch.object(ctrl, '_builder_alive', return_value=False):
+            st = ctrl.state()
+            self.assertEqual(st['golden_build']['phase'], 'interrupted')
+            self.assertFalse(st['golden_build']['active'])
+
+    def test_golden_build_rejects_invalid_inputs(self):
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+        with self.assertRaises(debian_engine.DebianControllerError):
+            ctrl.start_golden_build({'disk_gib': 5})
+        with self.assertRaises(debian_engine.DebianControllerError):
+            ctrl.start_golden_build({'proxy_port': 80})
+        with self.assertRaises(debian_engine.DebianControllerError) as ctx:
+            ctrl.start_golden_build({'disk_gib': 16})
+        self.assertEqual(ctx.exception.code, 'gvproxy_missing')
 
 
 if __name__ == '__main__':

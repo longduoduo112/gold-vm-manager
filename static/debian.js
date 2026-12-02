@@ -2,7 +2,7 @@
   'use strict';
 
   const TOKEN_KEY = 'gold-vm-manager-token';
-  const POLL_MS = 4000;
+  const POLL_MS = 3000;
   let lastData = null;
   let busy = false;
 
@@ -47,8 +47,10 @@
     setTimeout(() => item.remove(), isError ? 9000 : 5000);
   }
 
-  function pill(label, ok) {
-    return el('span', `debian-pill ${ok ? 'ready' : 'warn'}`, `${ok ? '✓' : '•'} ${label}`);
+  function pill(label, tone = 'warn') {
+    const cls = tone === true || tone === 'ready' ? 'ready' : tone === 'err' ? 'err' : 'warn';
+    const prefix = cls === 'ready' ? '✓' : cls === 'err' ? '!' : '•';
+    return el('span', `debian-pill ${cls}`, `${prefix} ${label}`);
   }
 
   function btn(label, cls, handler, disabled = false) {
@@ -88,7 +90,7 @@
       input.autocomplete = 'off';
       input.spellcheck = false;
       if (spec.placeholder) input.placeholder = spec.placeholder;
-      if (spec.value !== undefined) input.value = String(spec.value);
+      if (spec.value !== undefined && spec.value !== null) input.value = String(spec.value);
       if (spec.min !== undefined) input.min = String(spec.min);
       if (spec.max !== undefined) input.max = String(spec.max);
       if (spec.required !== false) input.required = true;
@@ -130,7 +132,8 @@
       errorEl.hidden = true;
       const values = {};
       for (const [k, inp] of Object.entries(inputs)) {
-        values[k] = inp.type === 'number' ? Number(inp.value) : inp.value.trim();
+        const raw = inp.value.trim();
+        values[k] = inp.type === 'number' ? (raw === '' ? null : Number(raw)) : raw;
       }
       submitBtn.disabled = true;
       try {
@@ -140,6 +143,193 @@
         errorEl.textContent = err.message || '操作失败';
         errorEl.hidden = false;
         submitBtn.disabled = false;
+      }
+    });
+
+    dialog.showModal();
+  }
+
+  function openSharesModal(vm) {
+    const dialog = el('dialog', 'modal share-modal');
+    const form = el('form', '');
+    form.noValidate = true;
+
+    const head = el('div', 'modal-heading');
+    const headLeft = el('div', '');
+    headLeft.append(el('div', 'eyebrow', 'VIRTIOFS SHARED DIRECTORIES'), el('h2', '', `「${vm.name}」共享目录`));
+    const closeBtn = el('button', 'icon-button', '×');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', '关闭对话框');
+    head.append(headLeft, closeBtn);
+    form.append(head);
+
+    form.append(el('p', 'modal-description', '通过 VirtioFS 挂载到 Debian 客机 /mnt/shared/<名称>。不会创建或删除宿主机原目录；变更在下次启动时生效。'));
+
+    const draft = (Array.isArray(vm.shares) ? vm.shares : []).map((s) => ({
+      id: s.id || undefined,
+      name: s.name,
+      path: s.path,
+      read_only: Boolean(s.read_only),
+      enabled: s.enabled !== false,
+    }));
+    const originalRW = new Set(
+      draft.filter((s) => s.enabled && !s.read_only).map((s) => `${s.path}\0${s.name}`),
+    );
+
+    const listEl = el('div', 'debian-share-list');
+    const writeWarn = el('div', 'write-warning');
+    writeWarn.hidden = true;
+    writeWarn.append(
+      el('strong', '', '读写权限允许 Debian 客机修改或删除宿主机目录内的文件'),
+      el('p', '', '请勿共享密钥目录、系统目录或虚拟机镜像目录。'),
+    );
+    const ackLabel = el('label', 'checkbox-label');
+    const ackInput = el('input', '');
+    ackInput.type = 'checkbox';
+    ackLabel.append(ackInput, el('span', '', '我了解风险，明确允许客机写入新增的读写共享目录'));
+    writeWarn.append(ackLabel);
+
+    function needsWriteAck() {
+      return draft.some((s) => s.enabled && !s.read_only && !originalRW.has(`${s.path}\0${s.name}`));
+    }
+
+    function renderDraft() {
+      listEl.replaceChildren();
+      if (!draft.length) {
+        listEl.append(el('p', 'form-note', '当前未配置任何宿主共享目录（零共享默认最安全）。'));
+      } else {
+        draft.forEach((item, idx) => {
+          const row = el('div', 'debian-share-row');
+          const info = el('div', 'debian-share-info');
+          info.append(
+            el('strong', '', `${item.name} · ${item.read_only ? '只读' : '读写'}${item.enabled ? '' : '（已停用）'}`),
+            el('span', 'debian-share-path', `${item.path} → /mnt/shared/${item.name}`),
+          );
+          const rowActions = el('div', 'debian-share-row-actions');
+          rowActions.append(
+            btn(item.read_only ? '改为读写' : '改为只读', 'button button-secondary', () => {
+              item.read_only = !item.read_only;
+              renderDraft();
+            }),
+            btn(item.enabled ? '停用' : '启用', 'button button-secondary', () => {
+              item.enabled = !item.enabled;
+              renderDraft();
+            }),
+            btn('移除', 'button button-secondary', () => {
+              draft.splice(idx, 1);
+              renderDraft();
+            }),
+          );
+          row.append(info, rowActions);
+          listEl.append(row);
+        });
+      }
+      const needAck = needsWriteAck();
+      writeWarn.hidden = !needAck;
+      if (!needAck) ackInput.checked = false;
+    }
+
+    const addSection = el('div', 'debian-share-add');
+    const nameField = el('div', 'field');
+    nameField.append(el('label', '', '新增共享名称'));
+    const nameInput = el('input', '');
+    nameInput.placeholder = '例如 project';
+    nameInput.autocomplete = 'off';
+    nameField.append(nameInput);
+
+    const pathField = el('div', 'field');
+    pathField.append(el('label', '', '宿主机绝对路径'));
+    const pathInput = el('input', '');
+    pathInput.placeholder = '/Users/你的用户名/Projects';
+    pathInput.autocomplete = 'off';
+    pathInput.spellcheck = false;
+    pathField.append(pathInput);
+
+    const modeField = el('div', 'field');
+    modeField.append(el('label', '', '访问权限'));
+    const modeSelect = el('select', '');
+    const optRo = el('option', '', '只读 · 客机仅可查看');
+    optRo.value = 'ro';
+    const optRw = el('option', '', '读写 · 客机可修改宿主机文件');
+    optRw.value = 'rw';
+    modeSelect.append(optRo, optRw);
+    modeField.append(modeSelect);
+
+    const addError = el('p', 'form-error', '');
+    addError.hidden = true;
+
+    const addBtn = btn('添加到列表', 'button button-secondary', () => {
+      addError.hidden = true;
+      const n = nameInput.value.trim();
+      const p = pathInput.value.trim();
+      if (!n || !p) {
+        addError.textContent = '请先填写共享名称和宿主机绝对路径';
+        addError.hidden = false;
+        return;
+      }
+      draft.push({ name: n, path: p, read_only: modeSelect.value !== 'rw', enabled: true });
+      nameInput.value = '';
+      pathInput.value = '';
+      modeSelect.value = 'ro';
+      renderDraft();
+    });
+
+    addSection.append(nameField, pathField, modeField, addError, addBtn);
+
+    const errorEl = el('p', 'form-error', '');
+    errorEl.hidden = true;
+    errorEl.setAttribute('role', 'alert');
+
+    const footer = el('div', 'modal-footer');
+    const cancelBtn = el('button', 'button button-secondary', '取消');
+    cancelBtn.type = 'button';
+    const saveBtn = el('button', 'button button-primary', '保存共享配置');
+    saveBtn.type = 'submit';
+    footer.append(cancelBtn, saveBtn);
+
+    form.append(listEl, addSection, writeWarn, errorEl, footer);
+    dialog.append(form);
+    document.body.append(dialog);
+    renderDraft();
+
+    function close() {
+      if (dialog.open) dialog.close();
+      dialog.remove();
+    }
+
+    closeBtn.addEventListener('click', close);
+    cancelBtn.addEventListener('click', close);
+    dialog.addEventListener('cancel', (ev) => {
+      ev.preventDefault();
+      close();
+    });
+
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      errorEl.hidden = true;
+      if (needsWriteAck() && !ackInput.checked) {
+        errorEl.textContent = '请先勾选读写风险确认后再保存';
+        errorEl.hidden = false;
+        return;
+      }
+      saveBtn.disabled = true;
+      try {
+        const sharesPayload = draft.map((s) => {
+          const item = { name: s.name, path: s.path, read_only: s.read_only, enabled: s.enabled };
+          if (s.id) item.id = s.id;
+          return item;
+        });
+        const res = await req(`/api/debian/vms/${encodeURIComponent(vm.name)}/shares`, 'POST', {
+          shares: sharesPayload,
+          acknowledge_write: needsWriteAck() ? ackInput.checked : false,
+        });
+        showNotice(res.message || '已保存 Debian 共享目录配置');
+        await refresh();
+        close();
+      } catch (err) {
+        errorEl.textContent = err.message || '保存共享目录失败';
+        errorEl.hidden = false;
+        saveBtn.disabled = false;
       }
     });
 
@@ -170,6 +360,28 @@
       busy = false;
       render();
     }
+  }
+
+  function handleBuildGolden() {
+    openModal({
+      eyebrow: 'REPRODUCIBLE GOLDEN BUILD',
+      title: '从零构建 Debian 13 母镜像',
+      description: '下载官方 Debian 13 ARM64 云镜像，校验 SHA-256 与 Anthropic GPG 指纹，在隔离 VZ 中自动安装 Openbox、TigerVNC、tint2、Chromium、中文字体、Claude Desktop 与 Claude CLI（约 4 分钟）。',
+      fields: [
+        { name: 'disk_gib', label: '母镜像虚拟磁盘容量（GiB）', type: 'number', value: 16, min: 12, max: 64, hint: '默认 16 GiB（稀疏占用仅约 3–4 GiB）' },
+        { name: 'proxy_port', label: '本机回环代理端口（可选，用于加速下载）', type: 'number', value: '', min: 1024, max: 65535, required: false, placeholder: '留空直连，或填如 7897', hint: '仅在构建母镜像时使用；运行正式 VM 仍由独立 Mihomo + PacketPolicy 硬锁' },
+      ],
+      submitLabel: '开始后台构建',
+      onSubmit: async (v) => {
+        const body = { disk_gib: v.disk_gib || 16 };
+        if (v.proxy_port !== null && !Number.isNaN(v.proxy_port)) {
+          body.proxy_port = v.proxy_port;
+        }
+        await req('/api/debian/golden/build', 'POST', body);
+        showNotice('已启动后台构建 Debian 13 母镜像，下方将实时显示进度');
+        await refresh();
+      },
+    });
   }
 
   function handleImportGolden() {
@@ -281,18 +493,50 @@
     });
   }
 
+  function renderBuildBanner(section, build) {
+    let banner = document.getElementById('debian-build-banner');
+    if (!build || (!build.active && build.phase === 'completed')) {
+      if (banner) banner.remove();
+      return;
+    }
+    if (!banner) {
+      banner = el('div', 'debian-build-banner');
+      banner.id = 'debian-build-banner';
+      const list = document.getElementById('debian-vm-list');
+      section.insertBefore(banner, list);
+    }
+    const isErr = build.phase === 'failed' || build.phase === 'interrupted';
+    banner.className = `debian-build-banner${isErr ? ' error' : ''}`;
+    banner.replaceChildren();
+
+    const head = el('div', 'debian-build-head');
+    head.append(
+      el('span', '', isErr ? 'Debian 13 母镜像构建未完成' : `正在构建 Debian 13 母镜像（${build.progress ?? 0}%）`),
+      pill(build.phase || 'running', isErr ? 'err' : 'warn'),
+    );
+    const prog = el('progress', 'debian-progress');
+    prog.max = 100;
+    prog.value = Number(build.progress || 0);
+    const msg = el('p', 'debian-build-msg', build.message || '');
+    banner.append(head, prog, msg);
+  }
+
   function render() {
+    const section = document.getElementById('debian-section');
     const bar = document.getElementById('debian-engine-bar');
     const list = document.getElementById('debian-vm-list');
-    if (!bar || !list || !lastData) return;
+    if (!section || !bar || !list || !lastData) return;
 
     bar.replaceChildren();
     list.replaceChildren();
 
     const eng = lastData.engine || {};
+    const build = lastData.golden_build || null;
+    const building = Boolean(build && build.active);
+
     const pills = el('div', 'debian-pills');
     pills.append(
-      pill('零 Tart 原生 VZ', true),
+      pill('零 Tart 原生 VZ', 'ready'),
       pill(eng.helper_ready ? 'GoldDebianVM 已就绪' : 'GoldDebianVM 待编译', eng.helper_ready),
       pill(eng.gvproxy_ready ? 'gvproxy 已就绪' : '缺少 gvproxy', eng.gvproxy_ready),
       pill(eng.mihomo_ready ? `Mihomo ${eng.mihomo_version || ''}` : 'Mihomo 待下载校验', eng.mihomo_ready),
@@ -306,17 +550,20 @@
 
     const actions = el('div', 'debian-actions-bar');
     actions.append(
-      btn('准备引擎与 Mihomo', 'button button-secondary', handlePrepareTools, busy),
-      btn('导入母镜像', 'button button-secondary', handleImportGolden, busy),
+      btn('准备引擎与 Mihomo', 'button button-secondary', handlePrepareTools, busy || building),
+      btn('从零构建母镜像', 'button button-secondary', handleBuildGolden, busy || building || !eng.gvproxy_ready),
+      btn('导入母镜像', 'button button-secondary', handleImportGolden, busy || building),
       btn('新建 Debian VM', 'button button-primary', handleCreateVM, busy || !eng.golden_ready),
     );
     bar.append(pills, actions);
 
+    renderBuildBanner(section, build);
+
     const vms = Array.isArray(lastData.vms) ? lastData.vms : [];
     if (!vms.length) {
       list.append(el('div', 'debian-empty', eng.golden_ready
-        ? '尚未创建 Debian 13 轻量虚拟机。点击「新建 Debian VM」即可通过 APFS 秒级克隆启动（实占 ~3 GiB 磁盘、约 700 MiB 内存）。'
-        : '请先点击「导入母镜像」或运行 debian_builder.py 构建 Debian 13 + Claude Desktop 母镜像。'));
+        ? '尚未创建 Debian 13 轻量虚拟机。点击「新建 Debian VM」即可通过 APFS 秒级克隆启动（实占 ~3–4 GiB 磁盘、约 700 MiB 内存）。'
+        : '请先点击「从零构建母镜像」或「导入母镜像」准备 Debian 13 + Claude Desktop 母镜像。'));
       return;
     }
 
@@ -342,6 +589,18 @@
         meta.append(el('span', '', `防火墙：放行 ${allowed} / 拦截 ${dropped}`));
       }
 
+      const shares = Array.isArray(vm.shares) ? vm.shares : [];
+      const sharesPreview = el('div', 'debian-shares-preview');
+      if (shares.length) {
+        for (const s of shares) {
+          const modeLabel = s.read_only ? '只读' : '读写';
+          const stateSuffix = s.enabled === false ? '·停用' : '';
+          sharesPreview.append(
+            el('span', `debian-share-chip${s.read_only ? '' : ' rw'}`, `📁 ${s.name} (${modeLabel}${stateSuffix})`),
+          );
+        }
+      }
+
       const row = el('div', 'debian-card-actions');
       if (vm.state !== 'running') {
         row.append(
@@ -352,17 +611,21 @@
             busy,
           ),
           btn('绑定独立 VPN', 'button button-secondary', () => handleBindVPN(vm), busy),
+          btn('共享目录', 'button button-secondary', () => openSharesModal(vm), busy),
           btn('删除', 'button button-secondary', () => handleDelete(vm), busy),
         );
       } else {
         row.append(
           btn('打开桌面 (VNC)', 'button button-primary', () => handleAction(vm, 'open-vnc'), busy),
+          btn('共享目录', 'button button-secondary', () => openSharesModal(vm), busy),
           btn('正常关机', 'button button-secondary', () => handleAction(vm, 'shutdown'), busy),
           btn('强制停止', 'button button-secondary', () => handleForceStop(vm), busy),
         );
       }
 
-      card.append(head, meta, row);
+      card.append(head, meta);
+      if (shares.length) card.append(sharesPreview);
+      card.append(row);
       list.append(card);
     }
   }

@@ -44,10 +44,54 @@
   color: #92400e;
 }
 
+.debian-pill.err {
+  background: #fef2f2;
+  color: #991b1b;
+}
+
 .debian-actions-bar {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.debian-build-banner {
+  padding: 14px 18px;
+  border-radius: 14px;
+  background: #f8fafc;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.debian-build-banner.error {
+  background: #fef2f2;
+  border-color: rgba(185, 28, 28, 0.25);
+}
+
+.debian-build-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.debian-build-msg {
+  margin: 0;
+  font-size: 13px;
+  color: #475569;
+}
+
+.debian-progress {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  accent-color: #2563eb;
 }
 
 .debian-vm-list {
@@ -87,6 +131,25 @@
   gap: 10px;
 }
 
+.debian-shares-preview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.debian-share-chip {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  color: #334155;
+}
+
+.debian-share-chip.rw {
+  background: #fff7ed;
+  color: #9a3412;
+}
+
 .debian-card-actions {
   display: flex;
   flex-wrap: wrap;
@@ -102,4 +165,47 @@
   color: #64748b;
   font-size: 13.5px;
   text-align: center;
+}
+
+.debian-share-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.debian-share-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  font-size: 12.5px;
+}
+
+.debian-share-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.debian-share-path {
+  color: #64748b;
+  word-break: break-all;
+}
+
+.debian-share-row-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.debian-share-add {
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  padding-top: 12px;
+  margin-top: 6px;
 }

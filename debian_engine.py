@@ -4,7 +4,7 @@ Keeps manager.py integration minimal and self-contained. No import side effects.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import signal
@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 import debian_artifacts as artifacts
 import debian_registry as dreg
@@ -128,8 +129,145 @@ class DebianController:
             return {
                 'ok': True,
                 'engine': gstatus,
+                'golden_build': self.golden_build_status(),
                 'vms': vms,
             }
+
+    def _golden_build_path(self) -> Path:
+        return artifacts.debian_root(self.state_dir) / 'golden-build.json'
+
+    def _builder_alive(self, job: dict) -> bool:
+        pid = job.get('pid')
+        jid = job.get('job_id')
+        if type(pid) is not int or pid <= 1 or type(jid) is not str:
+            return False
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        try:
+            argv = process_identity.arguments(pid)
+        except (OSError, ValueError):
+            return False
+        if not argv:
+            return False
+        has_script = any(Path(a).name == 'debian_builder.py' for a in argv)
+        has_job = any(argv[i:i + 2] == ['--job-id', jid] for i in range(len(argv) - 1))
+        return has_script and has_job
+
+    def golden_build_status(self) -> dict | None:
+        path = self._golden_build_path()
+        try:
+            job = registry.read_private(path)
+        except (ValueError, OSError):
+            return None
+        if not isinstance(job, dict):
+            return None
+        phase = job.get('phase')
+        active_phases = ('queued', 'downloading_debian', 'compiling_engine', 'extracting_disk',
+                         'installing_desktop_claude', 'importing_golden')
+        if phase in active_phases and not self._builder_alive(job):
+            # Worker exited unexpectedly without writing a terminal phase.
+            return {
+                **job,
+                'phase': 'interrupted',
+                'active': False,
+                'message': '母镜像构建进程已退出，未完成构建；可重新发起构建。',
+            }
+        return {
+            **job,
+            'active': phase in active_phases,
+        }
+
+    def start_golden_build(self, payload: dict) -> dict:
+        allowed = {'disk_gib', 'proxy_port', 'staged_tar'}
+        if type(payload) is not dict or set(payload) - allowed:
+            raise DebianControllerError('构建母镜像请求格式错误')
+        disk_gib = payload.get('disk_gib', 16)
+        if type(disk_gib) is not int or not 12 <= disk_gib <= 64:
+            raise DebianControllerError('母镜像磁盘容量必须是 12 到 64 GiB 之间的整数')
+        proxy_port = payload.get('proxy_port')
+        if proxy_port is not None and (type(proxy_port) is not int or not 1024 <= proxy_port <= 65535):
+            raise DebianControllerError('本机回环代理端口必须是 1024 到 65535 之间的整数')
+        staged_tar = payload.get('staged_tar')
+        if staged_tar is not None:
+            if type(staged_tar) is not str:
+                raise DebianControllerError('本地 Debian 镜像路径格式无效')
+            try:
+                registry.safe_path(Path(staged_tar), must_exist=True)
+            except ValueError as exc:
+                raise DebianControllerError(str(exc), 'invalid_staged_tar', 400) from None
+
+        with self.lock:
+            current = self.golden_build_status()
+            if current and current.get('active'):
+                raise DebianControllerError('已有 Debian 13 母镜像正在构建中，请等待当前任务完成', 'busy', 409)
+            gstatus = artifacts.golden_status(self.state_dir, source_dir=self.source_dir)
+            if not gstatus['gvproxy_ready']:
+                raise DebianControllerError('缺少已授权的 gvproxy-darwin 网络后端，无法构建母镜像', 'gvproxy_missing', 409)
+
+            job_id = uuid.uuid4().hex
+            status_path = self._golden_build_path()
+            registry.private_dir(status_path.parent)
+            logs_dir = self.state_dir / 'logs'
+            registry.private_dir(logs_dir)
+            logfile = logs_dir / f'debian-golden-{job_id[:8]}.log'
+            if logfile.is_symlink():
+                raise DebianControllerError('构建日志路径异常', 'unsafe_log', 500)
+
+            builder = registry.safe_path(self.source_dir / 'debian_builder.py', must_exist=True)
+            argv = [
+                sys.executable, '-B', str(builder),
+                '--state-dir', str(self.state_dir),
+                '--source-dir', str(self.source_dir),
+                '--disk-gib', str(disk_gib),
+                '--status-file', str(status_path),
+                '--job-id', job_id,
+            ]
+            if proxy_port is not None:
+                argv.extend(['--proxy-port', str(proxy_port)])
+            if staged_tar is not None:
+                argv.extend(['--debian-tar-xz', staged_tar])
+
+            env = {
+                'HOME': str(registry.HOME),
+                'PATH': '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin',
+                'LANG': 'en_US.UTF-8',
+                'PYTHONNOUSERSITE': '1',
+                'PYTHONDONTWRITEBYTECODE': '1',
+            }
+            if proxy_port is not None:
+                env['http_proxy'] = f'http://127.0.0.1:{proxy_port}'
+                env['https_proxy'] = f'http://127.0.0.1:{proxy_port}'
+
+            with logfile.open('x', encoding='utf-8') as log:
+                os.chmod(logfile, 0o600)
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    cwd=str(self.source_dir),
+                    start_new_session=True,
+                    close_fds=True,
+                )
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            job = {
+                'version': 1,
+                'job_id': job_id,
+                'pid': proc.pid,
+                'phase': 'queued',
+                'progress': 2,
+                'message': '已启动 Debian 13 母镜像构建任务，正在准备官方镜像…',
+                'started_at': now_iso,
+                'updated_at': now_iso,
+                'error': None,
+            }
+            registry.write_private(status_path, job)
+            self._emit('debian-golden', 'build', '已启动从零构建 Debian 13 + Claude Desktop 母镜像任务')
+            return {'ok': True, 'job': {**job, 'active': True}}
 
     def prepare_golden(self, payload: dict) -> dict:
         if type(payload) is not dict:
