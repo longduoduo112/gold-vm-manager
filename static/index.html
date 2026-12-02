@@ -9,8 +9,10 @@
   <title>Gold · 本地虚拟机工作空间</title>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/preinstall.css">
+  <link rel="stylesheet" href="/debian.css">
   <script src="/preinstall.js" defer></script>
   <script src="/github-star.js" defer></script>
+  <script src="/debian.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -48,6 +50,11 @@
       <section id="vm-overview" class="vm-overview" aria-label="虚拟机概览"></section>
       <div class="section-heading"><h2>虚拟机管理</h2><span>操作与共享目录</span></div>
       <section id="workspace-detail" class="workspace-detail" aria-label="当前虚拟机"><div class="loading-panel"><span class="loading-ring" aria-hidden="true"></span><h2>正在连接你的工作空间</h2><p>从本机读取真实状态，不预填演示数据。</p></div></section>
+      <section id="debian-section" class="debian-section" aria-label="Debian 13 轻量虚拟机">
+        <div class="section-heading"><h2>Debian 13 轻量引擎</h2><span>原生 Apple Virtualization · 零 Tart · PacketPolicy 硬锁</span></div>
+        <div id="debian-engine-bar" class="debian-engine-bar"></div>
+        <div id="debian-vm-list" class="debian-vm-list"></div>
+      </section>
       <section class="activity-section"><div class="section-heading"><h2>最近动态</h2><span>由本机服务提供</span></div><div id="activity-list" class="activity-list"><p class="empty-inline">连接后显示操作记录</p></div></section>
       <footer class="page-footer"><span>GOLD / LOCAL COMPUTING, CONSIDERED.</span><span>共享目录只在下次冷启动时应用；恢复不会更新挂载。</span></footer>
     </main>

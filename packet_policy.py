@@ -119,6 +119,7 @@ class PacketPolicy:
         gateway_ip: str = '192.168.127.1',
         gateway_mac: str = '5a:94:ef:e4:0c:dd',
         allow_management: bool = False,
+        management_ports: Iterable[int] = (22,),
         max_flows: int = 512,
         max_dhcp_transactions: int = 16,
         tcp_timeout: float = 300.0,
@@ -139,6 +140,10 @@ class PacketPolicy:
         if type(allow_management) is not bool:
             raise ValueError('allow_management must be bool')
         self._allow_management = allow_management
+        ports = frozenset(management_ports)
+        if not ports or len(ports) > 4 or any(type(p) is not int or not 1 <= p <= 65535 or p == 53 for p in ports):
+            raise ValueError('management_ports must contain 1..4 valid non-DNS TCP ports')
+        self._management_ports = ports
         self.max_flows = _positive_int(max_flows, 'max_flows')
         self.max_dhcp_transactions = _positive_int(max_dhcp_transactions, 'max_dhcp_transactions')
         for value in (tcp_timeout, udp_timeout, dhcp_timeout):
@@ -409,7 +414,7 @@ class PacketPolicy:
         _require(p.sport != 53 and p.dport != 53, 'dns')
         peer, peer_port, local_port = ((p.dst, p.dport, p.sport) if outbound
                                       else (p.src, p.sport, p.dport))
-        management = p.protocol == 6 and peer == self.gateway_ip and local_port == 22
+        management = p.protocol == 6 and peer == self.gateway_ip and local_port in self._management_ports
         if management:
             _require(self._allow_management and 1024 <= peer_port <= 65535, 'management_disabled_or_port')
         else:
