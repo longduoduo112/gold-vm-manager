@@ -1,140 +1,242 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
-  <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
-  <title>Gold · 本地虚拟机工作空间</title>
-  <link rel="stylesheet" href="/style.css">
-  <link rel="stylesheet" href="/preinstall.css">
-  <script src="/preinstall.js" defer></script>
-  <script src="/github-star.js" defer></script>
-  <script src="/app.js" defer></script>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gold VM Manager — macOS Tart VM Manager</title>
+    <meta name="description" content="Native macOS manager for Tart VMs with opt-in host folder sharing and safe lifecycle controls.">
+    <meta name="theme-color" content="#1a1a2e">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐹</text></svg>">
+    <style>
+        :root {
+            --bg: #0f0f1a; --bg2: #1a1a2e; --bg3: #16213e;
+            --accent: #e94560; --accent2: #0f3460;
+            --text: #e0e0e0; --text2: #b0b0b0;
+            --code-bg: #0a0a15; --border: #2a2a4a; --gold: #f0c040;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.7; }
+        .hero { background: linear-gradient(135deg, var(--bg2), var(--bg3)); padding: 60px 20px; text-align: center; border-bottom: 2px solid var(--accent); }
+        .hero h1 { font-size: 2.5em; color: var(--gold); margin-bottom: 10px; }
+        .hero p { color: var(--text2); font-size: 1.1em; max-width: 600px; margin: 0 auto; }
+        .container { max-width: 900px; margin: 0 auto; padding: 30px 20px; }
+        h2 { color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: 8px; margin: 30px 0 15px; font-size: 1.5em; }
+        h3 { color: var(--gold); margin: 20px 0 10px; }
+        table { width: 100%; border-collapse: collapse; margin: 15px 0; background: var(--bg2); border-radius: 8px; overflow: hidden; }
+        th { background: var(--bg3); color: var(--gold); padding: 12px; text-align: left; }
+        td { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+        tr:hover td { background: rgba(233, 69, 96, 0.05); }
+        code { background: var(--code-bg); padding: 2px 6px; border-radius: 4px; font-family: 'SF Mono', 'Fira Code', monospace; font-size: 0.9em; color: var(--accent); }
+        pre { background: var(--code-bg); padding: 15px; border-radius: 8px; overflow-x: auto; margin: 15px 0; border: 1px solid var(--border); }
+        pre code { background: none; padding: 0; color: var(--text); }
+        a { color: var(--accent); text-decoration: none; }
+        a:hover { text-decoration: underline; }
+        .github-btn { display: inline-block; background: var(--accent); color: white; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: bold; margin: 10px 5px; transition: transform 0.2s; }
+        .github-btn:hover { transform: scale(1.05); text-decoration: none; }
+        hr { border: none; border-top: 1px solid var(--border); margin: 20px 0; }
+        blockquote { border-left: 3px solid var(--accent); padding-left: 15px; margin: 15px 0; color: var(--text2); font-style: italic; }
+        footer { text-align: center; padding: 30px; color: var(--text2); border-top: 1px solid var(--border); margin-top: 40px; }
+        .wechat-qr { text-align: center; padding: 20px; }
+        .wechat-qr img { max-width: 200px; border-radius: 12px; border: 2px solid var(--border); }
+    </style>
 </head>
 <body>
-  <a class="skip-link" href="#main">跳到工作空间</a>
-  <div class="app-shell">
-    <aside class="sidebar" aria-label="工作空间导航">
-      <a class="brand" href="/" aria-label="Gold VM Manager 首页"><span class="brand-mark" aria-hidden="true">g<span>·</span></span><span>gold<span class="brand-caption">VM MANAGER</span></span></a>
-      <div class="workspace-label"><span class="tiny-dot"></span> 独立本地工作空间</div>
-      <div class="nav-label">虚拟机 <span id="vm-total">04</span></div>
-      <nav id="vm-navigation" class="vm-navigation" aria-label="选择虚拟机"></nav>
-      <div class="sidebar-note"><span class="local-icon" aria-hidden="true">⌘</span><strong>你的 Mac，你的边界。</strong><p>所有操作仅在本机执行。<br>目录共享由你明确授权。</p></div>
-      <button id="project-star" class="project-star" type="button" hidden aria-haspopup="dialog" aria-controls="project-star-dialog"><span aria-hidden="true">☆</span> Star 支持项目</button>
-      <div class="sidebar-bottom"><span id="connection-indicator" class="connection-dot"></span><span id="connection-label">正在连接本机</span><button id="connection-settings" class="icon-button" type="button" aria-label="配置访问令牌" title="配置访问令牌">⚙</button></div>
-    </aside>
-    <main id="main" class="main" tabindex="-1">
-      <header class="topbar preinstall-toolbar">
-        <div class="breadcrumb">工作空间 <span>/</span> 虚拟机控制台</div>
-        <div class="topbar-right">
-          <button id="preinstall-new" class="button button-primary" type="button" disabled>新建 VM 及预装软件</button>
-          <details id="create-advanced" class="preinstall-toolbar-more">
-            <summary class="button button-secondary">高级选项</summary>
-            <div class="preinstall-toolbar-panel">
-              <button id="new-vm" class="button button-secondary" type="button" aria-describedby="system-only-note" disabled>仅安装 VM</button>
-              <p id="system-only-note">只把 macOS 安装到暂存盘，不预装软件、不发布或开机。</p>
-            </div>
-          </details>
-          <span class="local-badge">LOCAL ONLY</span><span id="last-sync">等待同步</span><button id="refresh" class="icon-button" type="button" title="立即刷新" aria-label="立即刷新状态">↻</button>
+    <div class="hero">
+        <h1>🐹 Gold VM Manager</h1>
+        <p>Native macOS manager for Tart VMs &middot; Opt-in host folder sharing &middot; Explicit safe lifecycle controls</p>
+        <div style="margin-top: 20px;">
+            <a href="https://github.com/wbw20000/gold-vm-manager" class="github-btn">⭐ Star on GitHub</a>
+            <a href="https://github.com/wbw20000/gold-vm-manager/releases/tag/v1.5.3" class="github-btn" style="background: var(--accent2);">📥 Download v1.5.3</a>
         </div>
-      </header>
-      <section class="page-heading"><div><h1>虚拟机</h1><p>你的本地环境，一目了然。</p></div><div class="heading-badge"><span class="tiny-dot"></span> Gold VM Manager <span id="app-version"></span></div></section>
-      <section id="connection-banner" class="banner" hidden aria-live="polite"></section>
-      <section class="host-overview" aria-label="本机资源"><div class="host-title"><span class="host-symbol" aria-hidden="true">⌘</span><div><strong>本机资源</strong><span>HOST MACHINE</span></div></div><div class="host-metric"><span>处理器</span><strong id="host-cpu">—</strong></div><div class="host-metric"><span>统一内存</span><strong id="host-memory">—</strong></div><div class="host-metric"><span>可用磁盘</span><strong id="host-disk">—</strong></div><div class="host-summary"><span id="running-count">—</span><small>台虚拟机运行中</small></div></section>
-      <section id="build-job" class="banner" hidden aria-live="polite"></section>
-      <section id="initialization-job" class="banner" hidden aria-live="polite"></section>
-      <section id="vm-overview" class="vm-overview" aria-label="虚拟机概览"></section>
-      <div class="section-heading"><h2>虚拟机管理</h2><span>操作与共享目录</span></div>
-      <section id="workspace-detail" class="workspace-detail" aria-label="当前虚拟机"><div class="loading-panel"><span class="loading-ring" aria-hidden="true"></span><h2>正在连接你的工作空间</h2><p>从本机读取真实状态，不预填演示数据。</p></div></section>
-      <section class="activity-section"><div class="section-heading"><h2>最近动态</h2><span>由本机服务提供</span></div><div id="activity-list" class="activity-list"><p class="empty-inline">连接后显示操作记录</p></div></section>
-      <footer class="page-footer"><span>GOLD / LOCAL COMPUTING, CONSIDERED.</span><span>共享目录只在下次冷启动时应用；恢复不会更新挂载。</span></footer>
-    </main>
-  </div>
-  <dialog id="project-star-dialog" class="modal confirm-modal project-star-dialog" aria-labelledby="project-star-title" aria-describedby="project-star-description">
-    <div class="modal-heading"><h2 id="project-star-title">用 Star 支持 Gold VM</h2><button id="project-star-close" class="icon-button" type="button" aria-label="关闭 Star 对话框">×</button></div>
-    <p id="project-star-description" class="modal-description">在 GitHub 登录并授权后，App 会用你的账号为 <strong>wbw20000/gold-vm-manager</strong> 点 Star。成功后不再显示提醒。</p>
-    <div id="project-star-code-panel" class="project-star-code-panel" hidden>
-      <p>在 GitHub 输入此授权码</p>
-      <output id="project-star-code" class="project-star-code" aria-label="GitHub 授权码"></output>
-      <div class="project-star-code-actions"><button id="project-star-copy" class="button button-secondary" type="button">复制授权码</button><a id="project-star-login" class="button button-primary" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer">前往 GitHub 授权 ↗</a></div>
     </div>
-    <p id="project-star-status" class="form-note" role="status" aria-live="polite">授权仅用于本次 Star，App 不保存 GitHub 登录凭据。</p>
-    <div class="modal-footer"><button id="project-star-cancel" class="button button-secondary" type="button">暂不支持</button><button id="project-star-start" class="button button-primary" type="button">登录授权并 Star</button></div>
-  </dialog>
-  <dialog id="build-dialog" class="modal share-modal" aria-labelledby="build-title">
-    <form id="build-form" novalidate>
-      <div class="modal-heading"><div><div class="eyebrow">A CLEAN START</div><h2 id="build-title">新建 VM</h2></div><button class="icon-button dialog-close" type="button" aria-label="关闭对话框">×</button></div>
-      <p id="build-description" class="modal-description"></p>
-      <div class="field"><label for="build-name">虚拟机名称 · 由你填写</label><input id="build-name" maxlength="64" autocomplete="off" spellcheck="false" placeholder="输入名称，不会自动命名" required><button id="build-keep-name" class="text-button" type="button" hidden>使用原名称</button><small>支持中文、字母、数字、空格、短横线、下划线；不能覆盖其他 VM。</small></div>
-      <div class="field"><label for="build-cpu">CPU（vCPU）</label><input id="build-cpu" type="number" min="2" step="1" value="2" required></div>
-      <div class="field"><label for="build-memory">内存（GiB）</label><input id="build-memory" type="number" min="4" step="1" value="4" required></div>
-      <div class="field"><label for="build-disk">磁盘（GiB）</label><input id="build-disk" type="number" min="30" max="1024" step="1" value="50" required aria-describedby="build-disk-error build-disk-note">
-        <p id="build-disk-error" class="form-error" role="status" hidden>磁盘容量无效：请输入 30–1024 GiB 范围内的整数。</p>
-        <small id="build-disk-note">30–1024 GiB，填整数，默认 50 GiB。较小的磁盘可能放不下 macOS 或后续系统更新。默认 2 vCPU／4 GiB，可手动调整。镜像最低要求不满足时会拒绝，不会偷偷增加资源。2 核可能较慢或有稳定性风险。</small></div>
-      <div class="field"><label for="build-image-mode">全新 macOS 来源</label><select id="build-image-mode"><option value="latest">从 Apple 下载当前宿主支持的最新恢复镜像</option><option value="local">选择已有 Apple IPSW 恢复镜像</option></select></div>
-      <div id="build-image-local" class="field" hidden><label for="build-ipsw">本机 IPSW 文件</label><div class="path-input"><input id="build-ipsw" autocomplete="off" placeholder="/绝对路径/macOS.ipsw"><button id="pick-ipsw" class="button button-secondary" type="button">选择镜像…</button></div></div>
-      <div id="build-offline-notice" hidden><p class="write-warning">只安装 macOS 到新暂存盘。恢复后停止，不预装软件、不读取宿主代理，也不会创建可启动的 VM。</p><label class="checkbox-label"><input id="build-offline-ack" type="checkbox"><span>我确认只用已核验来源的本地 IPSW 安装到暂存盘，不自动下载或开机。</span></label></div>
-      <div id="build-legacy-setup">
-      <div id="build-setup-profile"></div>
-      <p class="form-note">从零安装：新磁盘、NVRAM、ECID 与 MAC；硬件型号受 Apple 限制，不承诺全部硬件字段不同。安装阶段无网卡，完成后仅通过专属端点防护联网。</p>
-      <p class="write-warning">原型功能：创建、重建、删除和启动已在开发环境通过面板验证，不代表完整自动初始化或任意环境兼容。首次设置与软件安装仍需手动完成。失败可能保留暂存文件；请先备份重要数据。</p>
-      <label class="checkbox-label"><input id="build-setup-ack" type="checkbox"><span>允许复制宿主当前 Clash 节点配置到新 VM 的只读安装材料；不复制 Claude／CCBaga 身份库、钥匙串或浏览器资料。<small>首次需要在 VM 内完成 macOS 设置并运行 setup 安装向导，授权 Clash/Mihomo 核心服务（不含 Verge 图形客户端）、安装软件、检查代理并自行登录 Claude。创建成功不代表这些步骤已完成。</small></span></label>
-      </div>
-      <div id="build-erase-warning" class="write-warning" hidden><strong>不可撤销：旧 VM 内的内容将全部丢弃</strong><p>确认后会先准备镜像和新系统，再删除旧磁盘及暂停状态，不保留旧 VM 备份。宿主共享原文件不会删除，但新 VM 的共享配置会清空。远端 token 不会因此撤销，宿主备份也不会自动擦除。</p><label class="checkbox-label"><input id="build-erase-ack" type="checkbox"><span>我确认删除选中的旧 VM 全部内容</span></label></div>
-      <p id="build-error" class="form-error" role="alert" hidden></p>
-      <div class="modal-footer"><button class="button button-secondary dialog-close" type="button">取消</button><button id="build-submit" class="button button-primary" type="submit" disabled>开始新建</button></div>
-    </form>
-  </dialog>
-  <dialog id="growth-dialog" class="modal confirm-modal" aria-labelledby="growth-title" aria-describedby="growth-current growth-warning">
-    <form id="growth-form" novalidate>
-      <div class="modal-heading"><h2 id="growth-title">扩容磁盘</h2></div>
-      <p id="growth-current" class="modal-description"></p>
-      <div class="field"><label for="growth-target">目标总容量（GiB）</label><input id="growth-target" type="number" min="30" max="1024" step="1" required aria-describedby="growth-note growth-error"><small id="growth-note">30–1024 GiB，填整数。填写扩容后的总容量，不是增量；只能扩大。</small></div>
-      <p id="growth-warning" class="write-warning">建议先备份这台 VM。此操作仅扩大虚拟磁盘，不会自动开机，不在宿主机挂载或格式化磁盘。若客机未显示新增空间，可能还需在客机内扩展 GPT 分区和 APFS 容器。</p>
-      <p id="growth-error" class="form-error" role="status" hidden></p>
-      <div class="modal-footer"><button id="growth-cancel" class="button button-secondary dialog-close" type="button">关闭</button><button id="growth-submit" class="button button-primary" type="button" disabled>确认扩容</button></div>
-    </form>
-  </dialog>
-  <dialog id="delete-dialog" class="modal confirm-modal" aria-labelledby="delete-title" aria-describedby="delete-description">
-    <form id="delete-form" novalidate>
-      <div class="modal-heading"><h2 id="delete-title">永久删除 VM</h2><button class="icon-button dialog-close" type="button" aria-label="关闭">×</button></div>
-      <p id="delete-description" class="write-warning">不可撤销：永久删除选中 VM 的磁盘、配置与暂停状态，不提供撤销或备份。不会删除宿主共享目录原文件；不会撤销远端令牌或清除宿主备份。运行中的 VM 必须先正常关机；本操作不会自动关机或强制停止。</p>
-      <p id="delete-error" class="form-error" role="alert" hidden></p>
-      <div class="modal-footer"><button class="button button-secondary dialog-close" type="button">取消</button><button id="delete-submit" class="button button-danger" type="submit" disabled>永久删除 VM</button></div>
-    </form>
-  </dialog>
-  <dialog id="initialize-dialog" class="modal share-modal" aria-labelledby="initialize-title">
-    <form id="initialize-form" novalidate>
-      <div class="modal-heading"><h2 id="initialize-title">自动初始化 · 预览</h2><button class="icon-button dialog-close" type="button" aria-label="关闭">×</button></div>
-      <p class="write-warning">预览：当前宿主 macOS 26 的客机 UI 自动化尚未完成真实端到端验收。遇到未知页面必须停止，不猜测点击；启动请求不代表初始化完成。已有账号或恢复模式不适用。</p>
-      <div id="initialize-setup-profile"></div>
-      <p id="initialize-native-note" class="form-note"></p>
-      <p class="form-note">用户名、全名和密码仅在原生 App 的安全表单内填写，不会进入网页、模型或此请求。此页面只提交非敏感初始化模板；不会自动使用 Apple Account。</p>
-      <p id="initialize-error" class="form-error" role="alert" hidden></p>
-      <div class="modal-footer"><button class="button button-secondary dialog-close" type="button">取消</button><button id="initialize-submit" class="button button-primary" type="submit">在原生 App 继续…</button></div>
-    </form>
-  </dialog>
-  <dialog id="share-dialog" class="modal share-modal" aria-labelledby="share-title" aria-describedby="share-description">
-    <form id="share-form" novalidate>
-      <div class="modal-heading"><div><div class="eyebrow">SHARED DIRECTORY</div><h2 id="share-title">添加共享目录</h2></div><button class="icon-button dialog-close" type="button" aria-label="关闭对话框">×</button></div>
-      <p id="share-description" class="modal-description">只共享你需要的目录。不会创建、移动或删除主机文件。</p>
-      <div class="field"><label for="share-name">共享名称</label><input id="share-name" name="name" autocomplete="off" maxlength="100" placeholder="例如 project" required><small>客机挂载位置 <code id="guest-path-preview">/Volumes/My Shared Files/…</code></small></div>
-      <div class="field"><label for="share-path">主机目录</label><div class="path-input"><input id="share-path" name="path" autocomplete="off" spellcheck="false" placeholder="/Users/你的用户名/Projects" required><button id="pick-directory" class="button button-secondary" type="button">选择目录…</button></div><small id="picker-hint">可以打开原生目录选择器，也可以手动填写绝对路径。</small></div>
-      <div class="field"><label for="share-mode">访问权限</label><select id="share-mode" name="mode"><option value="ro">只读 · 客机可查看，不可修改</option><option value="rw">读写 · 客机可修改主机文件</option></select></div>
-      <div id="write-warning" class="write-warning" hidden><strong>读写权限会直接影响主机文件</strong><p>客机对该目录的修改、覆盖和删除会同步到主机。请勿共享密钥、系统目录或虚拟机镜像。</p><label class="checkbox-label"><input id="write-ack" type="checkbox"><span>我了解风险，允许客机写入这个主机目录</span></label></div>
-      <label class="checkbox-label enabled-field"><input id="share-enabled" type="checkbox" checked><span>启用这个共享目录<small>关闭后仍保留配置，不会删除任何文件。</small></span></label>
-      <p class="form-note">运行或暂停期间保存的变更，需正常关机后重新启动才会生效。</p>
-      <p id="share-form-error" class="form-error" role="alert" hidden></p>
-      <div class="modal-footer"><button class="button button-secondary dialog-close" type="button">取消</button><button id="share-submit" class="button button-primary" type="submit">保存目录</button></div>
-    </form>
-  </dialog>
-  <dialog id="confirm-dialog" class="modal confirm-modal" aria-labelledby="confirm-title" aria-describedby="confirm-description">
-    <form id="confirm-form" novalidate><div class="modal-heading"><div><div id="confirm-eyebrow" class="eyebrow">PLEASE CONFIRM</div><h2 id="confirm-title">确认操作</h2></div><button class="icon-button dialog-close" type="button" aria-label="关闭对话框">×</button></div><p id="confirm-description" class="modal-description"></p><p id="confirm-error" class="form-error" role="alert" hidden></p><div class="modal-footer"><button class="button button-secondary dialog-close" type="button">取消</button><button id="confirm-submit" class="button button-primary" type="submit">确认</button></div></form>
-  </dialog>
-  <dialog id="token-dialog" class="modal" aria-labelledby="token-title" aria-describedby="token-description"><form id="token-form"><div class="modal-heading"><div><div class="eyebrow">LOCAL CONNECTION</div><h2 id="token-title">连接本机服务</h2></div><button class="icon-button dialog-close" type="button" aria-label="关闭对话框">×</button></div><p id="token-description" class="modal-description">请从启动器打开带访问令牌的链接，或在这里手动输入令牌。令牌仅保存在当前标签页的会话中。</p><div class="field"><label for="token-input">访问令牌</label><input id="token-input" type="password" required autocomplete="off" spellcheck="false" placeholder="粘贴本机访问令牌"></div><div class="modal-footer"><button class="button button-secondary dialog-close" type="button">取消</button><button class="button button-primary" type="submit">连接</button></div></form></dialog>
-  <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
-  <noscript><div class="noscript">请启用 JavaScript，以安全地连接本机虚拟机服务。</div></noscript>
+    <div class="container">
+        <h1 id="gold-vm-manager">Gold VM Manager</h1>
+<p>在 Apple Silicon Mac 上为 Claude Code 创建一台独立的 macOS 虚拟机。需要处理 Mac 上的项目时，你可以选择要共享的项目目录，默认只读。</p>
+<p><strong><a href="#安装管理器宿主-mac">开始安装</a></strong> · <a href="https://github.com/wbw20000/gold-vm-manager/releases/tag/v1.5.3">下载 v1.5.3 源码</a> · <a href="README.en.md">English</a></p>
+<p><a href="docs/media/full-walkthrough.gif?raw=true"><img alt="从新建 macOS 虚拟机、安装四个应用和导入 YAML，到用 Claude Code 读取项目文件" src="docs/media/full-walkthrough.gif" /></a><br />
+<em>基于 v1.5.0 的全流程示意，约 1 分 58 秒。画面使用演示数据，Claude 回复为示例。</em></p>
+<p>首次设置用普通网络；完成设置后，受保护启动只允许客机通过已配置的代理节点出站，不会在代理断开时自动直连。</p>
+<p><a href="#下载并填写-yaml宿主-mac">填写 YAML</a> · <a href="#创建窗口逐项点">创建虚拟机</a> · <a href="#四个应用装好后怎么用客机">在客机使用 Claude</a> · <a href="#删除与重建">删除与重建</a></p>
+<h2 id="mac">安装管理器（宿主 Mac）</h2>
+<ol>
+<li><strong>先核对：</strong>Apple Silicon、macOS <strong>26.6.2</strong>（当前验证版本）、Apple Command Line Tools 或 Xcode、系统 Python 3.9+ 和 Ruby/Psych。1.5.1 版新建磁盘可设 <strong>30–1024 GiB</strong>（整数，默认 50）。选 30 GiB、镜像和虚拟盘在同一卷时，复用镜像需 <strong>42 GiB</strong> 可用空间，下载或重新导入则需 <strong>62 GiB</strong>。30 GiB 盘后续的应用与系统更新空间较紧。旧版 1.5.0 要求最低 50 GiB、至少 82 GiB 可用空间。</li>
+<li>在 <a href="https://github.com/wbw20000/gold-vm-manager/releases/tag/v1.5.3">v1.5.3 发布页</a>下载 <strong>Source code (zip)</strong> 并解压。双击 <a href="Install.command">Install.command</a>，或在源码目录运行 <code>./Install.command</code>。完成后，从 <code>~/Applications</code> 打开 <strong>Gold VM 管理器</strong>。</li>
+<li>这是<strong>本地签名的源码构建</strong>，不是 Apple 公证的成品安装包。安装器不覆盖已有 App，也不自动开机；不要关闭 Gatekeeper。另装新版本见<a href="SOURCE_INSTALL.md">源码安装指南</a>。</li>
+</ol>
+<p><strong>打开后的第一屏：</strong>在 Finder 的「前往 → 前往文件夹…」输入 <code>~/Applications</code>，双击 <strong>Gold VM 管理器</strong>。在「虚拟机控制台」看 <strong>本机资源 → 可用磁盘</strong>。右上角点 <strong>新建 VM 及预装软件</strong>；不要点旁边的「高级选项 → 仅安装 VM」，后者只生成系统暂存盘，不会发布可用的机器。左侧列表用于选择<strong>已有</strong>机器，不是创建入口。</p>
+<h2 id="yaml-mac">下载并填写 YAML（宿主 Mac）</h2>
+<ol>
+<li><strong>下载。</strong> 在管理器点「新建 VM 及预装软件 → 下载 YAML 填写模板」，或打开 <a href="examples/vpn/clash.yaml">GitHub 模板</a>，点右上角 <strong>Download raw file（下载原始文件）</strong>。<a href="https://raw.githubusercontent.com/wbw20000/gold-vm-manager/v1.5.3/examples/vpn/clash.yaml">也可直接打开原始 YAML</a>；如果浏览器显示文本而没下载，按 <code>⌘S</code>。把文件存到仓库之外，命名为 <code>clash.local.yaml</code>，不要带 <code>.txt</code> 后缀。</li>
+<li><strong>选协议。</strong> 用纯文本编辑器打开文件，把 <code>proxies: []</code> 改为 <code>proxies:</code>。找到与你的节点协议一致的一组示例，只删除<strong>那一组</strong>每行开头的 <code>#</code>，保留剩下的空格缩进。不要把订阅链接粘进 <code>server</code>。</li>
+<li><strong>填节点服务商给你的值。</strong> 例如 Trojan TLS/TCP 填好后的<strong>格式</strong>如下。<code>server</code> 是节点公网地址，<code>port</code> 是整数端口，<code>password</code> 是节点密码，<code>sni</code> 是服务商指定的 TLS 域名；以下全是占位值，不能直接连接。VLESS、TUIC 等请填模板里对应协议的字段，不要照搬 Trojan 密码栏。</li>
+</ol>
+<p><code>yaml
+   proxies:
+     - type: trojan
+       server: 192.0.2.10
+       port: 443
+       password: "REPLACE_WITH_TROJAN_PASSWORD"
+       sni: vpn.example.com
+       network: tcp
+       skip-cert-verify: false</code></p>
+<ol>
+<li><strong>复制路径。</strong> 保存后，在宿主 Finder 选中 <code>clash.local.yaml</code>，按 <code>⌥⌘C</code>（Option + Command + C）复制完整路径，回到刚才的创建窗口。粘贴的是<strong>路径</strong>，不是文件内容或订阅网址。</li>
+</ol>
+<h2 id="_1">创建窗口逐项点</h2>
+<p><strong>1.5 新功能：再建一台 VM。</strong> 如果本机有保存了构建时节点配置的 v3 VM，先核对「节点来源」中显示的 VM 名称（多台时默认是列表第一台），点 <strong>沿用并校验这组节点</strong>。看到「已沿用」后再确认创建，无需重填 YAML，也不会克隆或改变来源 VM。要换节点，选「填写新的节点」并按下面步骤操作。「继续配置 VPN」也支持这两种来源。</p>
+<p><strong>系统镜像已缓存？</strong> 保留默认镜像选项，不必重新选文件。窗口提示只表示缓存记录匹配；实际创建仍会完整核对 SHA-256。再次选择本地 IPSW 会重新导入一份约 20 GB 的副本。</p>
+<details>
+<summary>展开创建窗口截图：对照字段和底部提交按钮</summary>
+
+[![新建窗口的两区：全新系统与资源、Clash / Mihomo 配置](docs/media/manager-yaml-form.png)](docs/media/manager-yaml-form.png?raw=true)
+
+</details>
+
+<table>
+<thead>
+<tr>
+<th>屏幕上看到的区域</th>
+<th>填什么、点哪里</th>
+<th>怎样知道可以继续</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>1 · 全新系统与资源</strong></td>
+<td>在「新的 VM 名称」填未用过的名字，例如 <code>demo-mac</code>；初次可保留 2 核、4 GiB 内存、50 GiB 磁盘。</td>
+<td>名字不与左侧已有 VM 重复。</td>
+</tr>
+<tr>
+<td><strong>系统镜像来源</strong></td>
+<td>没有镜像就保留「经审核的固定 Apple 恢复镜像」。已有对应版本的 <code>.ipsw</code> 才选「我信任的本机 IPSW 绝对路径」，然后在「可信本地 IPSW 路径」粘贴<strong>镜像</strong>路径。</td>
+<td>默认方式无需填路径。「高级下载设置」通常留空；这里的代理只影响宿主下载，不是客机节点。</td>
+</tr>
+<tr>
+<td><strong>2 · Clash / Mihomo 配置</strong></td>
+<td>有 YAML 就不要勾「先不配置 VPN」，保持「手工填写」收起，将刚复制的路径粘到「本地 Clash YAML 绝对路径」。仅当 <code>server</code> 是域名时，展开「节点使用域名时的设置」并确认允许解析。</td>
+<td>点 <strong>校验并私有保存节点</strong>，看到「已私有保存 … 个节点 / … 个端点」。这只是格式校验，不是连通测试。</td>
+</tr>
+<tr>
+<td><strong>窗口底部</strong></td>
+<td>检查节点数量和归一化提示，点 <strong>同意并开始预装</strong>。</td>
+<td>主窗口出现「一键预装」任务卡。若提交按钮是灰色，先看前置检查，点「重新检查」；改过节点或校验过期时需重新校验。不要反复点创建。</td>
+</tr>
+<tr>
+<td><strong>主窗口任务卡</strong></td>
+<td>等待「获取经审核原始材料 → 离线安装系统 → 准备首次设置文件夹与受保护启动 → 发布新 VM」。</td>
+<td>看到 <strong>未启动 · 待首次设置</strong>，点 <strong>选择新 VM</strong>；也可在左侧点刚起的名字。此时还没开机。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>没有 YAML 的分支：</strong>在第 2 区勾「先不配置 VPN」→「同意并开始预装（暂不配置 VPN）」。等任务卡显示「系统已恢复 · 等待配置 VPN」，点 <strong>继续配置 VPN</strong> → 填 YAML 路径 → <strong>校验并私有保存节点</strong> → <strong>同意并继续配置 VPN</strong>。不用重建第二台。</p>
+<p><strong>不用 YAML 的另一种填法：</strong>有单个节点的参数，可展开「手工填写」→ 选择「节点协议」→ 填该协议显示的地址、端口及凭据 → 点「校验并私有保存节点」。收起「手工填写」才回到 YAML 模式，切换后需要重新校验。</p>
+<p><strong>节点配置存在哪里？</strong> 填好的 YAML 不上传 GitHub；宿主私有目录和首次设置的只读共享里含有明文节点凭据，不要分享填好的文件或 VM 磁盘。</p>
+<h2 id="_2">第一次使用：看状态，做下一步</h2>
+<table>
+<thead>
+<tr>
+<th>看到什么</th>
+<th>接下来做什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>宿主：未启动 · 待首次设置</strong></td>
+<td>选中 VM → <strong>首次设置启动…</strong> → 确认框点 <strong>用普通网络启动首次设置</strong>。卡片显示「首次设置 · 普通网络，未过滤」。若 VM 已运行但看不到客机画面，点 <strong>打开窗口</strong>，不是再点启动。</td>
+</tr>
+<tr>
+<td><strong>客机：macOS 设置助理</strong></td>
+<td>在虚拟机窗口内选择语言和地区，按屏幕提示完成设置，创建并登录客机本地账户。不同版本、地区的 Apple 页面可能不同；密码只在客机内输入。看到 Finder 桌面才进入下一步。</td>
+</tr>
+<tr>
+<td><strong>客机：Finder → My Shared Files → gold-installers</strong></td>
+<td>先读「先读我.txt」。把 <strong>CCBaga A、CCBaga B、Clash Verge、Claude Desktop</strong> 从共享文件夹<strong>逐个拖到客机桌面，再逐个拖进「应用程序」</strong>。在 Finder 按 <code>⇧⌘A</code> 可打开「应用程序」；不要从共享里直接运行。</td>
+</tr>
+<tr>
+<td><strong>客机：gold-installers → 剪贴板共享</strong></td>
+<td>双击「安装剪贴板共享.command」，等终端窗口显示结果后按回车关闭，不需要管理员密码。之后宿主和这台客机可以互相复制粘贴文字（VM 运行时双向同步，复制敏感内容前留意）；传文件仍用共享文件夹。卸载方法见同一文件夹的「说明.txt」。</td>
+</tr>
+<tr>
+<td><strong>四个应用已在「应用程序」</strong></td>
+<td>不用把四个都打开。先配置 Clash Verge，再用 CCBaga A 自检，最后使用 Claude；具体操作如下。</td>
+</tr>
+</tbody>
+</table>
+<p><a href="docs/media/guest-install.gif?raw=true"><img alt="Finder 安装示意：共享文件夹 → 客机桌面 → 应用程序" src="docs/media/guest-install.gif" /></a><br />
+<em><a href="docs/media/guest-install.gif?raw=true">放大循环动图</a> · <a href="docs/media/guest-install.png?raw=true">静态步骤图</a>。示意动画，非客机实录。</em></p>
+<h2 id="_3">四个应用装好后怎么用（客机）</h2>
+<ol>
+<li><strong>先通代理：Clash Verge。</strong> 从「应用程序」打开 Clash Verge →「订阅 → 新建 → 本地 → 选择文件」，选择 <strong>My Shared Files → gold-installers → Clash 节点配置.yaml</strong>。点「保存」，再点选刚建的订阅使它生效。这里选的是管理器为这台客机生成的文件，<strong>不是 GitHub 的空模板</strong>。</li>
+<li><strong>开 TUN 并验证流量。</strong> 在 Clash Verge 的「设置」开启「虚拟网卡模式（TUN）」，按客机提示安装服务。用客机浏览器打开网页，同时看 Clash 的「连接」，确认这次请求走了选定的节点，而不是 <code>DIRECT</code>。首次设置用普通网络，能打开网页本身不算通过。</li>
+<li><strong>再做环境自检：CCBaga A。</strong> 点「浏览器环境」检测；「电脑环境」可对齐时区，按需在客机的「隐私与安全性 → 定位服务」关闭定位，再复查。此流程用 <strong>A</strong>，不需要同时启动 <strong>CCBaga B</strong>。各项变绿后可打开 <a href="https://ip.net.coffee/claude/">IP/DNS 自检页</a>，参考标准是 <strong>≥70 分且本次未报告 IP/DNS 泄露</strong>。这是第三方诊断，不是 Claude 的账号资格判定，不要在那里输入凭据。</li>
+<li><strong>切到日常网络。</strong> 确认代理正常后，在客机苹果菜单点「关机」，等宿主卡片显示「已关机」。在管理器选中同一台 VM →「标记首次设置完成…」→ 确认框点 <strong>标记首次设置完成</strong>。这个标记不可撤销。再点「受保护启动…」→ <strong>同意尝试受保护启动</strong> → 运行后点「打开窗口」。此时安装共享不再挂载，再检查一次 Clash 的连接记录。</li>
+<li><strong>最后用 Claude。</strong> 图形聊天就从客机「应用程序」打开 <strong>Claude Desktop</strong>；命令行开发请在<strong>客机内</strong>按 <a href="https://code.claude.com/docs/en/quickstart">Claude Code 官方指南</a>另行安装，再在客机终端运行 <code>claude</code> 并按官方提示登录。装好 Desktop 不等于装好了 Code。</li>
+</ol>
+<h2 id="vm">日常操作：先在左侧选对 VM</h2>
+<table>
+<thead>
+<tr>
+<th>我想做什么</th>
+<th>在宿主管理器里怎么点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>关机后扩容（1.5.1）</td>
+<td>先备份、在客机内正常关机，选中受支持的一键预装 VM → <strong>扩容磁盘…</strong> → 填<strong>目标总容量</strong>。例如 30 扩到 40 就填 <code>40</code>，不是 <code>10</code>。需宿主有至少「增量 + 2 GiB」余量。只扩虚拟设备、不缩盘、不启动 VM。开机后在客机「磁盘工具 → 显示所有设备」分别查看设备容量和 APFS 容器；若容器未自动扩大，先备份，再按分区布局处理，不要点「抹掉」。</td>
+</tr>
+<tr>
+<td>找回客机窗口、关机</td>
+<td>卡片显示「运行中」时点 <strong>打开窗口</strong>。要关机，先保存客机工作 → <strong>正常关机</strong> → 弹窗再点 <strong>正常关机</strong>；如客机也弹提示，到客机确认。等卡片变成「已关机」才算结束，关闭窗口不等于关机。</td>
+</tr>
+<tr>
+<td>共享一个项目目录</td>
+<td>「共享目录」区点 <strong>＋ 添加目录</strong> → 填「共享名称」→ <strong>选择目录…</strong> → 选权限（默认只读）→ 保持「启用这个共享目录」→ <strong>保存目录</strong>。选读写还须勾选风险确认。客机下次冷启动后，到 Finder「My Shared Files」找这个共享名称。</td>
+</tr>
+<tr>
+<td>调整或移除共享</td>
+<td>在对应目录行点 <strong>编辑 / 停用 / 启用</strong>；要彻底移除配置则点 <strong>移除 → 仅移除共享</strong>。不删除宿主原文件。运行中修改要等正常关机再启动才生效。</td>
+</tr>
+<tr>
+<td>暂停、恢复或处理卡死</td>
+<td>只有支持且本次没有活动共享的运行中 VM 才能点 <strong>暂停</strong>；支持恢复的已暂停 VM 点 <strong>继续运行</strong>。一键预装 VM 不支持暂停。<strong>强制停止… → 强制停止</strong> 仅用于卡死且正常关机无效，会丢未保存工作；<strong>丢弃暂停状态… → 丢弃暂停状态</strong> 会丢失保存的会话。</td>
+</tr>
+<tr>
+<td>忘记客机登录密码</td>
+<td>仅当旧版兼容 VM 已关机且有 <strong>恢复模式…</strong> 按钮时，点它 → <strong>恢复模式启动</strong>，在客机内按 macOS 提示处理。它不抹盘，也不保证能重置密码；不是「彻底重建」。</td>
+</tr>
+<tr>
+<td>预装任务失败</td>
+<td>在任务卡看「失败步骤」和「代码」，必要时点右上角 <strong>↻</strong> 刷新。若出现 <strong>归档此失败任务（保留暂存盘） → 归档失败任务</strong>，它只归档任务记录，不删磁盘、不续接、不释放已占空间。</td>
+</tr>
+</tbody>
+</table>
+<h2 id="_4">删除与重建</h2>
+<p><strong>删除一台 VM</strong>（<a href="docs/media/manager-delete-confirm.png?raw=true">看删除确认框</a>）：先备份需要的客机文件并正常关机。左侧点目标名称 → 在「虚拟机管理」点 <strong>删除 VM…</strong> → 核对弹窗标题「永久删除 <em>目标名称</em>？」→ 确定才点红色 <strong>永久删除 VM</strong>；点「取消」则不删。运行中不能提交；若删除已暂停的 VM，其暂停状态也会丢失。自 1.4.0 起<strong>不用再输入名字</strong>。等任务显示「已删除」且目标从列表消失。删除不可撤销，不删宿主共享原目录，镜像、缓存和日志可能仍保留。</p>
+<p><strong>彻底重建</strong>（<a href="docs/media/manager-legacy-rebuild.png?raw=true">看旧版兼容 VM 的重建窗口</a>）：这是<strong>替换旧系统</strong>，不是重启。仅部分旧 macOS VM 有此按钮；通过 1.4.0 一键预装创建的 VM <strong>没有</strong>。对支持的 VM：</p>
+<ol>
+<li>先备份，正常关机（或确认可以丢弃暂停状态）。左侧选目标 → <strong>彻底重建…</strong>。</li>
+<li>填<strong>新环境</strong>的名称，或点 <strong>使用原名称</strong>；选 CPU、内存、磁盘和镜像来源。若选本地 IPSW，点 <strong>选择镜像…</strong>。这里填名是给新环境命名，不是要求再抄一遍旧名确认。</li>
+<li>阅读旧流程的安装材料说明。分别勾选「允许复制宿主当前 Clash 节点配置到新 VM 的只读安装材料…」和「我确认删除选中的旧 VM 全部内容」。只有同意这<strong>两项</strong>才点 <strong>确认删除旧环境并重建</strong>。成功时旧盘和暂停状态都不保留，新环境不继承共享配置；不是新版的 <code>gold-installers</code> 流程。</li>
+</ol>
+<p><strong>没有「彻底重建…」但想从头来？</strong> 走右上角 <strong>新建 VM 及预装软件</strong>，用不同名称创建。先验证新机可以使用，再决定是否备份并删除旧机，不必先冒险删盘。</p>
+<p><a href="docs/first-run-troubleshooting.md">遇到问题？空间不足 / 设置助理转圈 / Clash 提示临时路径</a> · <a href="ONE_CLICK_PREINSTALL.md">完整设置指南</a> · <a href="SECURITY.md">隐私与安全</a></p>
+<h2 id="_5">作者使用记录</h2>
+<blockquote>
+<p><strong>我的使用记录（本人确认：2026-11-21）</strong>：我现在就在用这台虚拟机跑 Claude Code。用 Pro 的 4 天没有被封；升级 Max 后，截至这次记录，用了 2 天，也没有被封。<a href="https://x.com/clarkwang258/status/2123747367639994757">我的使用分享 ↗</a></p>
+<p><strong>升级 Max 起的日历计数：第 <!-- max-days:start -->11<!-- max-days:end --> 天。</strong> 数字每天按新加坡日期更新，不登录或查询我的 Claude 账号；上面那段是我本人确认过的记录。</p>
+</blockquote>
+<h2 id="_6">微信交流群</h2>
+<p><strong><a href="https://weixin.qq.com/g/AQYAAPf4RetqvfmC_PFeoetvISRRU4Y-B1BZlwG-dyrykaI4CneEduPdU73JP6Kr">加入 Glod_VM 交流群 4</a></strong> · 用微信扫一扫；手机上可长按识别。二维码注明 12 月 8 日前有效。</p>
+<p><a href="docs/media/wechat-group.png?raw=true"><img src="docs/media/wechat-group.png" width="300" alt="Glod_VM 交流群 4 二维码，点开放大"></a></p>
+    </div>
+    <footer>
+        <p>Gold VM Manager &middot; Built for Apple Silicon Mac &middot; Powered by Tart</p>
+        <p style="margin-top: 10px; font-size: 0.9em;">
+            <a href="https://github.com/wbw20000/gold-vm-manager">GitHub</a> &middot;
+            <a href="https://github.com/wbw20000/gold-vm-manager/releases">Releases</a> &middot;
+            <a href="https://github.com/wbw20000/gold-vm-manager/blob/main/SECURITY.md">Security</a>
+        </p>
+    </footer>
 </body>
 </html>
