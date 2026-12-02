@@ -50,11 +50,13 @@ Zero-Tart, Apple-native `Virtualization.framework` Linux VM engine built alongsi
 - Live Web UI Browser QA (`1440x900` against real `manager.AppServer` on `127.0.0.1:18799`):
   - **0 console errors**, **0 CSP violations** (`50/50` HTTP 200), **0 horizontal overflow**
   - Verified readiness bar, live 75% `<progress>` golden build banner, VM card with share chip, `<dialog>` shared-folder modal (including `改为读写` write-risk warning & checkbox), and `<dialog>` create-VM modal.
-- Live Apple Silicon hardware E2E (`GoldDebianVM.swift` + `mihomo v1.19.34` + `gvproxy` + `PacketPolicy` + `debian_launcher.py --network-mode protected --self-test`):
+- Live Apple Silicon hardware E2E (`GoldDebianVM.swift` + `mihomo v1.19.34` + `gvproxy` + `PacketPolicy` + VirtioFS + `debian_launcher.py --network-mode protected`):
   - Helper compile & sign: `1.31s`
   - Golden template APFS import: `8.2 ms`
   - New VM APFS clone: `12.1 ms`
-  - VZ boot: `113 ms`, protected VNC `RFB 003.008` ready through `PacketPolicy`: `14.61s` (`in.allowed: 17`, `out.allowed: 11`, `out.dropped: 16`), clean ACPI shutdown (`rc=0`).
+  - VZ boot: `113 ms`; in-guest `Mihomo Meta v1.19.34` (`with_gvisor`) initialized in `0ms`, `Meta` TUN interface `UP`, listening on `127.0.0.1:7890`
+  - Coexistence verified: host loopback VNC `RFB 003.008` stays reachable through `PacketPolicy` **after** Mihomo strict TUN is up (`route-exclude-address: ['192.168.127.0/24']`)
+  - Leak checks inside guest: `HOST_PROXY=BLOCKED` (`192.168.127.254:7897`), `DIRECT_INET=BLOCKED` (`1.1.1.1`), VirtioFS `/mnt/shared/diag` verified, clean ACPI shutdown (`rc=0`).
 
 ## Notes for Claude Code Before Merging to `main`
 
