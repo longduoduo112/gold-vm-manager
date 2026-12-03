@@ -52,7 +52,7 @@ DEBIAN_13_IMAGE = PinnedArtifact(
     size_bytes=219750512,
     sha256='456dce80d4fa7e45479f5a5ea6a9abeeded45bdfb12fefdeb1bc1aa8c9b76926',
     filename='debian-13-genericcloud-arm64-20261130-2678.tar.xz',
-    allowed_hosts=('cloud.debian.org', 'cdimage.debian.org', 'deb.debian.org'),
+    allowed_hosts=('cloud.debian.org', 'cdimage.debian.org', 'deb.debian.org', 'ftp.acc.umu.se', '.ftp.acc.umu.se'),
 )
 
 MIHOMO_LINUX_ARM64 = PinnedArtifact(
@@ -72,25 +72,39 @@ HELPER_ENTITLEMENTS = 'CleanVMInstaller.entitlements.plist'
 GEN_ID_RE = re.compile(r'^[0-9a-f]{32}$')
 
 
+def _host_allowed(host: str, allowed_hosts: tuple[str, ...]) -> bool:
+    normalized = (host or '').lower().rstrip('.')
+    if not normalized:
+        return False
+    for entry in allowed_hosts:
+        rule = entry.lower()
+        if rule.startswith('.'):
+            if normalized.endswith(rule) and len(normalized) > len(rule):
+                return True
+        elif normalized == rule:
+            return True
+    return False
+
+
 class _PinnedHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Fail-closed HTTPS redirect handler restricted to explicit allowlisted hosts."""
 
     def __init__(self, allowed_hosts: tuple[str, ...]) -> None:
         super().__init__()
-        self._allowed = frozenset(h.lower() for h in allowed_hosts)
+        self._allowed = tuple(h.lower() for h in allowed_hosts)
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urllib.parse.urljoin(req.full_url, newurl)
         parsed = urllib.parse.urlsplit(target)
         host = (parsed.hostname or '').lower()
-        if parsed.scheme != 'https' or host not in self._allowed:
+        if parsed.scheme != 'https' or not _host_allowed(host, self._allowed):
             raise DebianArtifactError('disallowed_redirect', '下载重定向到未授权地址，已拒绝')
         return super().redirect_request(req, fp, code, msg, headers, target)
 
 
 def pinned_urlopen(artifact: PinnedArtifact, *, timeout: int = 180, proxy_port: int | None = None):
     parsed = urllib.parse.urlsplit(artifact.url)
-    if parsed.scheme != 'https' or (parsed.hostname or '').lower() not in {h.lower() for h in artifact.allowed_hosts}:
+    if parsed.scheme != 'https' or not _host_allowed(parsed.hostname or '', artifact.allowed_hosts):
         raise DebianArtifactError('disallowed_url', '下载地址不在受信任白名单内')
     proxies = {}
     if proxy_port is not None:
