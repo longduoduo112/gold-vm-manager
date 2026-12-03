@@ -260,6 +260,7 @@ def build_golden_template(
         work_base = artifacts.tmp_root(state_dir)
         work = Path(tempfile.mkdtemp(prefix='gold-deb-builder-', dir=str(work_base))).resolve(strict=True)
         os.chmod(work, 0o700)
+        sock_dir: Path | None = None
         try:
             report('extracting_disk', 38, f'正在解压基础磁盘并调整容量至 {disk_gib} GiB')
             disk = work / 'disk.raw'
@@ -385,8 +386,9 @@ def build_golden_template(
                         backend.kill()
                         backend.wait(timeout=5)
                 backend_log.close()
-                shutil.rmtree(sock_dir, ignore_errors=True)
         finally:
+            if sock_dir is not None:
+                shutil.rmtree(sock_dir, ignore_errors=True)
             shutil.rmtree(work, ignore_errors=True)
     except Exception as exc:
         msg = str(exc) if isinstance(exc, artifacts.DebianArtifactError) else f'母镜像构建失败：{type(exc).__name__}'

@@ -122,6 +122,9 @@ class DebianController:
         l_kind, launcher_pid = self._launcher_probe(vm_id, status)
         v_kind, vm_pid = self._vm_child_probe(vm_id, status)
 
+        if v_kind == 'uncertain' or l_kind == 'uncertain':
+            return 'unknown', status, None
+
         if l_kind == 'match' and launcher_pid is not None:
             st = status.get('state')
             if st == 'stopping':
@@ -130,8 +133,8 @@ class DebianController:
                 return 'starting', status, launcher_pid
             return 'running', status, launcher_pid
 
-        # Fail closed whenever run.lock is held, helper is alive, OR either recorded PID is alive with unreadable argv!
-        if locked or v_kind in ('match', 'uncertain') or l_kind == 'uncertain':
+        # Fail closed whenever run.lock is held or helper orphan is alive!
+        if locked or v_kind == 'match':
             return 'unknown', status, None
 
         # Pre-spawn reservation still within grace window (5s) -> starting!
