@@ -33,6 +33,7 @@ import setup_profile
 import oneclick
 import vpn_store
 import github_star
+import debian_engine
 
 APP = 'gold-vm-manager'
 VERSION = '1.5.3'
@@ -166,6 +167,8 @@ class Controller:
         self.github_star = github_star.StarService(
             lambda: private_json(STATE_DIR / "github-star.json", {}),
             lambda receipt: atomic_json(STATE_DIR / "github-star.json", receipt))
+        self.debian = debian_engine.DebianController(
+            STATE_DIR, Path(__file__).resolve().parent, event_cb=self.event)
         self._cache = None
         self._cache_at = 0.0
         try:
@@ -698,7 +701,37 @@ class Controller:
                     'host': {'cpu_count': os.cpu_count(), 'memory_gib': memory,
                              'free_disk_gib': round(usage.f_bavail * usage.f_frsize / (1024 ** 3), 1)},
                     'vms': vms, 'events': list(self.events), 'build_job': build,
-                    'capabilities': {'native_picker': True, 'create_vm': True, 'rebuild_vm': True, 'offline_validate': True, 'preinstall': True}}
+                    'capabilities': {'native_picker': True, 'create_vm': True, 'rebuild_vm': True, 'offline_validate': True, 'preinstall': True, 'debian_vz': True}}
+
+    def _debian_call(self, fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except debian_engine.DebianControllerError as exc:
+            raise AppError(str(exc), exc.code, exc.status) from None
+
+    def debian_state(self):
+        return self._debian_call(self.debian.state)
+
+    def debian_prepare_golden(self, payload):
+        return self._debian_call(self.debian.prepare_golden, payload)
+
+    def debian_build_golden(self, payload):
+        return self._debian_call(self.debian.start_golden_build, payload)
+
+    def debian_create(self, payload):
+        return self._debian_call(self.debian.create_vm, payload, existing_other_names=set(self.bases()))
+
+    def debian_action(self, vm, payload):
+        return self._debian_call(self.debian.action, vm, payload)
+
+    def debian_shares(self, vm, payload):
+        return self._debian_call(self.debian.save_shares, vm, payload)
+
+    def debian_vpn(self, vm, payload):
+        return self._debian_call(self.debian.bind_vpn, vm, payload)
+
+    def debian_delete(self, vm, payload):
+        return self._debian_call(self.debian.delete_vm, vm, payload)
 
     def save_shares(self, vm, payload):
         self._vm(vm)
@@ -1080,7 +1113,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.server.controller.preinstall_capabilities())
             elif path == '/api/preinstall/examples':
                 self._json(200, self.server.controller.preinstall_examples())
-            elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css', '/github-star.js'):
+            elif path == '/api/debian/state':
+                self._json(200, self.server.controller.debian_state())
+            elif path in ('/', '/index.html', '/app.js', '/style.css', '/preinstall.js', '/preinstall.css', '/github-star.js', '/debian.js', '/debian.css'):
                 name = 'index.html' if path in ('/', '/index.html') else path[1:]
                 asset = STATIC / name
                 if asset.is_symlink() or asset.resolve() != STATIC.resolve() / name:
@@ -1144,6 +1179,25 @@ class Handler(BaseHTTPRequestHandler):
                 value = self.server.controller.pick_directory(payload)
             elif path == '/api/reveal-directory':
                 value = self.server.controller.reveal(payload)
+            elif path == '/api/debian/golden/prepare':
+                value = self.server.controller.debian_prepare_golden(payload)
+            elif path == '/api/debian/golden/build':
+                value = self.server.controller.debian_build_golden(payload)
+            elif path == '/api/debian/vms/create':
+                value = self.server.controller.debian_create(payload)
+            elif path.startswith('/api/debian/vms/'):
+                dmatch = re.fullmatch(r'/api/debian/vms/([^/]+)/(action|shares|vpn|delete)', unquote(path, errors='strict'))
+                if not dmatch:
+                    raise AppError('未找到 Debian 操作', 'not_found', 404)
+                dvm, droute = dmatch.groups()
+                if droute == 'action':
+                    value = self.server.controller.debian_action(dvm, payload)
+                elif droute == 'shares':
+                    value = self.server.controller.debian_shares(dvm, payload)
+                elif droute == 'vpn':
+                    value = self.server.controller.debian_vpn(dvm, payload)
+                else:
+                    value = self.server.controller.debian_delete(dvm, payload)
             else:
                 match = re.fullmatch(r'/api/vms/([^/]+)/(action|shares|delete|expand-disk)', unquote(path, errors='strict'))
                 if not match:
@@ -1157,7 +1211,7 @@ class Handler(BaseHTTPRequestHandler):
                     value = self.server.controller.action(vm, payload)
                 else:
                     value = self.server.controller.save_shares(vm, payload)
-            self._json(202 if path.endswith(('/action','/delete')) or path in ('/api/build', '/api/preinstall/create', '/api/preinstall/resume') else 200, value)
+            self._json(202 if path.endswith(('/action','/delete')) or path in ('/api/build', '/api/preinstall/create', '/api/preinstall/resume', '/api/debian/golden/build') else 200, value)
         except AppError as e:
             self.close_connection = True
             self._json(e.status, {'ok': False, 'error': str(e), 'code': e.code})
