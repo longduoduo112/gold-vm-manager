@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import fcntl
 import json
 import os
@@ -542,14 +543,16 @@ def run_vm(
                     if policy.allow_outbound(data):
                         try:
                             backend_sock.send(data)
-                        except BlockingIOError:
-                            pass
+                        except OSError as exc:
+                            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+                                raise
                 else:
                     if policy.allow_inbound(data):
                         try:
                             host_sock.send(data)
-                        except BlockingIOError:
-                            pass
+                        except OSError as exc:
+                            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+                                raise
 
         if force_stop and child.poll() is None:
             _stop_proc(child, signum=signal.SIGTERM, timeout=10.0)

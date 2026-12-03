@@ -123,3 +123,43 @@ test('native login opens the fixed bridge without treating browser launch as Sta
   assert.equal(f.n().hidden, false);
   assert.equal(f.calls.length, 2);
 });
+
+test('autoOpen shows the Star dialog once when unstarred and stays quiet once starred', async () => {
+  const nodes = new Map(), responses = [];
+  function n(name = '') {
+    if (!nodes.has(name)) nodes.set(name, {
+      hidden: name === '', open: false, disabled: false, dataset: {}, textContent: '', listeners: {},
+      addEventListener(event, fn) { this.listeners[event] = fn; },
+      showModal() { this.open = true; },
+      close() { this.open = false; this.listeners.close?.(); },
+      focus() {},
+    });
+    return nodes.get(name);
+  }
+  const ctrl1 = mount({
+    document: { getElementById(id) { return n(id.replace(/^project-star-?/, '')); }, querySelector() { return null; } },
+    api: async () => responses.shift(),
+    toast() {},
+    browser: { navigator: { clipboard: { writeText: async () => {} } } },
+    timers: { setTimeout() { return 1; }, clearTimeout() {} },
+    autoOpen: true,
+  });
+  responses.push({ ok: true, status: 'idle', configured: true });
+  await ctrl1.refresh();
+  assert.equal(n('dialog').open, true);
+
+  // When already starred, autoOpen never opens the dialog
+  nodes.clear();
+  const ctrl2 = mount({
+    document: { getElementById(id) { return n(id.replace(/^project-star-?/, '')); }, querySelector() { return null; } },
+    api: async () => responses.shift(),
+    toast() {},
+    browser: { navigator: { clipboard: { writeText: async () => {} } } },
+    timers: { setTimeout() { return 1; }, clearTimeout() {} },
+    autoOpen: true,
+  });
+  responses.push({ ok: true, status: 'starred', persisted: true });
+  await ctrl2.refresh();
+  assert.equal(n('dialog').open, false);
+  assert.equal(n().hidden, true);
+});

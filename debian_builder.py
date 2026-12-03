@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import datetime, timezone
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -318,6 +319,9 @@ def build_golden_template(
                 backend_sock.bind(str(client_sock))
                 backend_sock.connect(str(gv_sock))
                 host_sock, vm_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+                for s in (backend_sock, host_sock, vm_sock):
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
                 backend_sock.send(b'VFKT')
                 backend_sock.setblocking(False)
                 host_sock.setblocking(False)
@@ -350,14 +354,20 @@ def build_golden_template(
                             elif cur == 'STEP=claude_cli':
                                 report('installing_desktop_claude', 88, '正在安装官方 Claude Code CLI 并清理安装缓存')
                     for key, _ in sel.select(timeout=0.05):
-                        data, _, flags, _ = key.fileobj.recvmsg(4096)
+                        try:
+                            data, _, flags, _ = key.fileobj.recvmsg(4096)
+                        except BlockingIOError:
+                            continue
                         if not data or (flags & socket.MSG_TRUNC):
                             continue
                         target = backend_sock if key.data == 'from_vm' else host_sock
                         try:
                             target.send(data)
-                        except BlockingIOError:
-                            pass
+                        except OSError as exc:
+                            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+                                pass
+                            else:
+                                raise
 
                 # Require BOTH clean guest poweroff (returncode == 0) AND post-sync BUILD_OK!
                 if child.poll() is None:
