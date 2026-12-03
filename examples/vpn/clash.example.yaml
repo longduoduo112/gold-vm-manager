@@ -1,0 +1,13 @@
+# Gold VM Manager · Trojan TLS/TCP 填写示例（演示值，不能连接）
+# 将 server、port、password、sni 换成服务商提供的值，另存为 clash.local.yaml。
+# server 可以是节点公网 IPv4 或节点域名；sni 应与服务商给出的 TLS 名称一致。
+# 其他协议请使用同一发布页的 clash.template.yaml，按对应协议填写。
+proxies:
+  - name: "我的 Trojan 节点"
+    type: trojan
+    server: 192.0.2.10
+    port: 443
+    password: "REPLACE_LOCALLY"
+    sni: vpn.example.com
+    network: tcp
+    skip-cert-verify: false

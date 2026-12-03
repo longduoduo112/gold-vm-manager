@@ -7,7 +7,7 @@
 ## Debian 桌面快速开始
 
 1. 安装管理器和 TigerVNC。在管理器中准备 Debian 运行环境，再创建一台轻量电脑。
-2. 选择「设置代理节点」导入本地 Clash YAML，经代理启动。虚拟机会从实际出口查询时区并应用到 Debian；也可以选择离线启动。
+2. 从[模板、填写示例与 AI 提示词](#下载并填写-yaml宿主-mac)准备好本地 Clash YAML，再到「设置代理节点」导入，经代理启动。虚拟机会从实际出口查询时区并应用到 Debian；也可以选择离线启动。
 3. 点「打开桌面」自动登录。在 Claude Desktop 输入 `nihao`，按空格选出「你好」。按 **Ctrl + 分号** 切换中英文，或在桌面空白处点右键切换。
 
 新版模板预装 Fcitx 5 拼音；已有 Debian 虚拟机在下次经代理启动时自动补装。关闭管理器窗口可按 **⌘W**，要关闭虚拟机请点卡片上的「关机」。
@@ -35,7 +35,9 @@ Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应�
 
 ## 下载并填写 YAML（宿主 Mac）
 
-1. **下载。** 在管理器点「新建 VM 及预装软件 → 下载 YAML 填写模板」，或打开 [GitHub 模板](examples/vpn/clash.yaml)，点右上角 **Download raw file（下载原始文件）**。[也可直接打开原始 YAML](https://raw.githubusercontent.com/wbw20000/gold-vm-manager/v1.5.3/examples/vpn/clash.yaml)；如果浏览器显示文本而没下载，按 `⌘S`。把文件存到仓库之外，命名为 `clash.local.yaml`，不要带 `.txt` 后缀。
+**想让 AI 帮你填？** 下载[多协议 YAML 空模板](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/clash.template.yaml)、[完整 Trojan 填写示例](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/clash.example.yaml)和[给 AI 的提示词](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/AI-fill-prompt.txt)。把两个公开样例和脱敏节点参数交给 AI，拿到草稿后，在本机替换密码、UUID 等占位符，保存为 `clash.local.yaml`。在 Debian 卡片的「设置代理节点」里粘贴文件绝对路径，点「检查并保存」。示例地址只用于演示。
+
+1. **下载。** 在管理器点「新建 VM 及预装软件 → 下载 YAML 填写模板」，或打开 [GitHub 模板](examples/vpn/clash.yaml)，点右上角 **Download raw file（下载原始文件）**。[也可直接打开原始 YAML](https://raw.githubusercontent.com/wbw20000/gold-vm-manager/v1.7.5/examples/vpn/clash.yaml)；如果浏览器显示文本而没下载，按 `⌘S`。把文件存到仓库之外，命名为 `clash.local.yaml`，不要带 `.txt` 后缀。
 2. **选协议。** 用纯文本编辑器打开文件，把 `proxies: []` 改为 `proxies:`。找到与你的节点协议一致的一组示例，只删除**那一组**每行开头的 `# `，保留剩下的空格缩进。不要把订阅链接粘进 `server`。
 3. **填节点服务商给你的值。** 例如 Trojan TLS/TCP 填好后的**格式**如下。`server` 是节点公网地址，`port` 是整数端口，`password` 是节点密码，`sni` 是服务商指定的 TLS 域名；以下全是占位值，不能直接连接。VLESS、TUIC 等请填模板里对应协议的字段，不要照搬 Trojan 密码栏。
 
