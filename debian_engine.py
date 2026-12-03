@@ -233,7 +233,7 @@ class DebianController:
         if not isinstance(job, dict):
             return None
         phase = job.get('phase')
-        active_phases = ('queued', 'downloading_debian', 'compiling_engine', 'extracting_disk',
+        active_phases = ('queued', 'preparing_tools', 'downloading_debian', 'compiling_engine', 'extracting_disk',
                          'installing_desktop_claude', 'importing_golden')
         if phase in active_phases and not self._builder_alive(job):
             # Bounded 15s grace window for pre-spawn queued state (pid=None); never stays stuck forever!
@@ -279,9 +279,6 @@ class DebianController:
             current = self.golden_build_status()
             if current and current.get('active'):
                 raise DebianControllerError('已有 Debian 13 母镜像正在构建中，请等待当前任务完成', 'busy', 409)
-            gstatus = artifacts.golden_status(self.state_dir, source_dir=self.source_dir)
-            if not gstatus['gvproxy_ready']:
-                raise DebianControllerError('缺少经过 Red Hat 签名的 gvproxy 网络后端，请先点击「准备引擎与 Mihomo」', 'gvproxy_missing', 409)
 
             job_id = uuid.uuid4().hex
             status_path = self._golden_build_path()

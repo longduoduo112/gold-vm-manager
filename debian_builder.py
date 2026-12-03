@@ -249,12 +249,17 @@ def build_golden_template(
         )
 
     try:
-        report('downloading_debian', 5, '正在获取并校验官方 Debian 13 ARM64 镜像')
-        tar_path = ensure_debian_base_tar(state_dir, staged_tar=staged_tar, proxy_port=proxy_port, progress_cb=report)
-
-        report('compiling_engine', 30, '正在编译并签名原生虚拟化引擎 GoldDebianVM 与校验 gvproxy')
+        report('preparing_tools', 5, '正在编译并签名原生虚拟化引擎 GoldDebianVM')
         helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
-        gvproxy_bin = artifacts.ensure_debian_gvproxy(state_dir, allow_download=False)
+
+        report('preparing_tools', 12, '正在校验并准备 Red Hat 公证版 gvproxy 网络后端')
+        gvproxy_bin = artifacts.ensure_debian_gvproxy(state_dir, allow_download=True)
+
+        report('preparing_tools', 20, '正在下载并校验官方 Linux ARM64 Mihomo 核心')
+        artifacts.ensure_mihomo_linux(state_dir, allow_download=True, proxy_port=proxy_port)
+
+        report('downloading_debian', 26, '正在获取并校验官方 Debian 13 ARM64 镜像')
+        tar_path = ensure_debian_base_tar(state_dir, staged_tar=staged_tar, proxy_port=proxy_port, progress_cb=report)
 
         # Canonical private 0700 workdir under STATE_DIR/debian/tmp (never symlinked /tmp!).
         work_base = artifacts.tmp_root(state_dir)

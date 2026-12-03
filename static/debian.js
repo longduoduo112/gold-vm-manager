@@ -511,21 +511,21 @@
 
   function handleBuildGolden() {
     openModal({
-      eyebrow: 'REPRODUCIBLE GOLDEN BUILD',
-      title: '从零构建 Debian 13 母镜像',
-      description: '下载官方 Debian 13 ARM64 云镜像，校验 SHA-256 与 Anthropic 主密钥指纹，在隔离 VZ 中安装桌面、Chromium、Claude Desktop 与 CLI（约 4 分钟），完成后原子发布新代际。',
+      eyebrow: 'ONE-CLICK DEBIAN SETUP',
+      title: '一键初始化 Debian 13 环境',
+      description: '自动编译原生引擎、验签 Red Hat gvproxy、下载校验 Mihomo 核心与官方 Debian 13 镜像，并在隔离环境中装好桌面、Chromium、Claude Desktop 与 CLI（首次约 4 分钟，以后新建 VM 仅需 0.01 秒）。',
       fields: [
         { name: 'disk_gib', label: '母镜像虚拟磁盘容量（GiB）', type: 'number', value: 16, min: 12, max: 64, hint: '默认 16 GiB（稀疏占用仅约 3–4 GiB）' },
-        { name: 'proxy_port', label: '本机回环代理端口（可选，用于加速下载）', type: 'number', value: '', min: 1024, max: 65535, required: false, placeholder: '留空直连，或填如 7897', hint: '仅在构建母镜像时使用；运行正式 VM 仍由独立 Mihomo + 硬锁控制' },
+        { name: 'proxy_port', label: '本机回环代理端口（可选，用于加速下载）', type: 'number', value: '', min: 1024, max: 65535, required: false, placeholder: '留空直连，或填如 7897', hint: '仅在初始化下载时使用；正式运行 VM 走每台独立的 Mihomo + 防泄漏硬锁' },
       ],
-      submitLabel: '开始后台构建',
+      submitLabel: '开始一键初始化',
       onSubmit: async (v) => {
         const body = { disk_gib: v.disk_gib || 16 };
         if (v.proxy_port !== null && !Number.isNaN(v.proxy_port)) {
           body.proxy_port = v.proxy_port;
         }
         await req('/api/debian/golden/build', 'POST', body);
-        showNotice('已启动后台构建 Debian 13 母镜像，下方将实时显示进度');
+        showNotice('已启动一键初始化 Debian 13 环境，下方将实时显示进度');
         await refresh();
       },
     });
@@ -665,6 +665,7 @@
     const list = document.getElementById('debian-vm-list');
     if (!section || !bar || !list) return;
 
+    const wasMoreOpen = Boolean(bar.querySelector('.debian-more-menu')?.open);
     bar.replaceChildren();
     list.replaceChildren();
 
@@ -694,12 +695,31 @@
     if (stale) pills.append(pill(`状态同步中断：${pollError}`, 'err'));
 
     const actions = el('div', 'debian-actions-bar');
-    actions.append(
-      btn('准备引擎与 Mihomo', 'button button-secondary', handlePrepareTools, busy || building || stale),
-      btn('从零构建母镜像', 'button button-secondary', handleBuildGolden, busy || building || stale || !eng.gvproxy_ready),
-      btn('导入母镜像', 'button button-secondary', handleImportGolden, busy || building || stale),
-      btn('新建 Debian VM', 'button button-primary', handleCreateVM, busy || stale || !eng.golden_ready),
+    if (!eng.golden_ready) {
+      actions.append(
+        btn('一键初始化 Debian 环境', 'button button-primary', handleBuildGolden, busy || building || stale),
+      );
+    } else {
+      actions.append(
+        btn('新建 Debian 虚拟机', 'button button-primary', handleCreateVM, busy || stale),
+      );
+    }
+
+    const more = el('details', 'debian-more-menu');
+    more.open = wasMoreOpen;
+    more.append(el('summary', 'button button-secondary', '高级 ▾'));
+    const morePanel = el('div', 'debian-more-panel');
+    if (eng.golden_ready) {
+      morePanel.append(
+        btn('重新构建母镜像', 'button button-secondary', () => { more.open = false; handleBuildGolden(); }, busy || building || stale),
+      );
+    }
+    morePanel.append(
+      btn('导入现成母镜像', 'button button-secondary', () => { more.open = false; handleImportGolden(); }, busy || building || stale),
+      btn('校验引擎与 Mihomo', 'button button-secondary', () => { more.open = false; handlePrepareTools(); }, busy || building || stale),
     );
+    more.append(morePanel);
+    actions.append(more);
     bar.append(pills, actions);
 
     renderBuildBanner(section, build);
@@ -707,8 +727,8 @@
     const vms = Array.isArray(lastData.vms) ? lastData.vms : [];
     if (!vms.length) {
       list.append(el('div', 'debian-empty', eng.golden_ready
-        ? '尚未创建 Debian 13 轻量虚拟机。点击「新建 Debian VM」即可通过 APFS 秒级克隆启动（实占 ~3–4 GiB 磁盘、约 700 MiB 内存）。'
-        : '请先点击「准备引擎与 Mihomo」，再选择「从零构建母镜像」或「导入母镜像」。'));
+        ? '点击上方「新建 Debian 虚拟机」即可 0.01 秒创建第一台独立小电脑；创建后这里会出现它的卡片，直接点 启动 / 打开桌面 / 正常关机 / 绑定独立 VPN / 共享目录。'
+        : '首次使用请点击上方「一键初始化 Debian 环境」（全自动配齐引擎、Mihomo 与母镜像）；完成后新建虚拟机，卡片上就会直接出现 启动、关机、打开桌面 等操作按钮。'));
       return;
     }
 
