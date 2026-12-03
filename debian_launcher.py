@@ -287,6 +287,7 @@ def run_vm(
     host_sock = vm_sock = backend_sock = None
     backend_log = None
     run_dir: Path | None = None
+    sock_dir: Path | None = None
     sel = selectors.DefaultSelector()
     probe_stop = threading.Event()
     force_stop = False
@@ -395,9 +396,11 @@ def run_vm(
             boot_script=boot_script,
         )
 
-        gv_sock = run_dir / 'gv.sock'
-        api_sock = run_dir / 'api.sock'
-        client_sock = run_dir / 'filter.sock'
+        # Use short /private/tmp dir for AF_UNIX sockets so sun_path stays << 104 bytes on Darwin!
+        sock_dir = artifacts.short_socket_dir('gl-')
+        gv_sock = sock_dir / 'gv.sock'
+        api_sock = sock_dir / 'api.sock'
+        client_sock = sock_dir / 'f.sock'
         gv_cfg = run_dir / 'gv.yaml'
         gv_cfg.write_text(
             'stack:\n'
@@ -439,7 +442,11 @@ def run_vm(
 
         vm_fd = vm_sock.fileno()
         os.set_inheritable(vm_fd, True)
+        # Inherit lock_fd into GoldDebianVM so the kernel holds run.lock as long as
+        # the VZ helper lives, even if debian_launcher.py is killed abruptly (closes P0-3!).
+        os.set_inheritable(lock_fd, True)
 
+        ready_file = run_dir / 'vm.ready'
         serial_log = vdir / 'serial.log'
         cmd = [
             str(helper_bin),
@@ -447,6 +454,7 @@ def run_vm(
             '--seed-iso', str(seed_iso),
             '--efi-vars', str(vdir / 'efi-vars.bin'),
             '--machine-id', str(vdir / 'machine-id.bin'),
+            '--ready-file', str(ready_file),
             '--mac', mac,
             '--cpus', str(cpus),
             '--memory-mib', str(memory_mib),
@@ -454,11 +462,12 @@ def run_vm(
             '--serial-log', str(serial_log),
             *share_args,
         ]
-        child = subprocess.Popen(cmd, pass_fds=(vm_fd,), stdin=subprocess.DEVNULL, close_fds=True)
+        child = subprocess.Popen(cmd, pass_fds=(vm_fd, lock_fd), stdin=subprocess.DEVNULL, close_fds=True)
         vm_sock.close()
         vm_sock = None
 
-        status.update(state='running', vm_pid=child.pid, gvproxy_pid=backend.pid)
+        # Stay in 'starting' until GoldDebianVM writes vm.ready (confirming vm.start + SIGUSR2 handler ready!).
+        status.update(state='starting', vm_pid=child.pid, gvproxy_pid=backend.pid)
         _write_status(vdir, status)
 
         sel.register(host_sock, selectors.EVENT_READ, 'from_vm')
@@ -478,13 +487,21 @@ def run_vm(
 
         last_status_flush = time.monotonic()
         t_start = last_status_flush
+        vm_ready = False
         sent_acpi = False
 
         while child.poll() is None and not force_stop:
             now = time.monotonic()
 
-            # On graceful SIGUSR2: forward ACPI request once, keep forwarding & holding run.lock until guest exits!
-            if graceful_requested and not sent_acpi:
+            if not vm_ready and ready_file.is_file():
+                vm_ready = True
+                if status['state'] == 'starting':
+                    status['state'] = 'running'
+                    _write_status(vdir, status)
+                    last_status_flush = now
+
+            # On graceful SIGUSR2: wait until vm_ready (SIGUSR2 handler armed), then send ACPI request once!
+            if graceful_requested and vm_ready and not sent_acpi:
                 sent_acpi = True
                 try:
                     child.send_signal(signal.SIGUSR2)
@@ -566,6 +583,8 @@ def run_vm(
             backend_log.close()
         if run_dir is not None:
             shutil.rmtree(run_dir, ignore_errors=True)
+        if sock_dir is not None:
+            shutil.rmtree(sock_dir, ignore_errors=True)
         status['ended_unix'] = time.time()
         if policy is not None:
             status['packet_stats'] = policy.snapshot()

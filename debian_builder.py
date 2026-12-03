@@ -278,7 +278,9 @@ def build_golden_template(
             seed_iso = work / 'seed.iso'
             _make_builder_seed(seed_iso, work_root=work, proxy_port=proxy_port)
 
-            gv_sock, api_sock, client_sock = work / 'gv.sock', work / 'api.sock', work / 'filter.sock'
+            # Use short /private/tmp socket dir so AF_UNIX sun_path stays well under Darwin's 104-byte cap!
+            sock_dir = artifacts.short_socket_dir('gb-')
+            gv_sock, api_sock, client_sock = sock_dir / 'gv.sock', sock_dir / 'api.sock', sock_dir / 'f.sock'
             gv_cfg = work / 'gv.yaml'
             gv_cfg.write_text(
                 'stack:\n'
@@ -370,11 +372,20 @@ def build_golden_template(
                         s.close()
                 if child and child.poll() is None:
                     child.terminate()
-                    child.wait(timeout=10)
+                    try:
+                        child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=5)
                 if backend.poll() is None:
                     backend.terminate()
-                    backend.wait(timeout=5)
+                    try:
+                        backend.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        backend.kill()
+                        backend.wait(timeout=5)
                 backend_log.close()
+                shutil.rmtree(sock_dir, ignore_errors=True)
         finally:
             shutil.rmtree(work, ignore_errors=True)
     except Exception as exc:

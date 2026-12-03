@@ -47,11 +47,11 @@ class PinnedArtifact:
 
 DEBIAN_13_IMAGE = PinnedArtifact(
     key='debian-13-genericcloud-arm64',
-    version='13-trixie-2026',
-    url='https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-arm64.tar.xz',
+    version='13-trixie-20261130-2678',
+    url='https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-arm64-20261130-2678.tar.xz',
     size_bytes=219750512,
     sha256='456dce80d4fa7e45479f5a5ea6a9abeeded45bdfb12fefdeb1bc1aa8c9b76926',
-    filename='debian-13-genericcloud-arm64.tar.xz',
+    filename='debian-13-genericcloud-arm64-20261130-2678.tar.xz',
     allowed_hosts=('cloud.debian.org', 'cdimage.debian.org', 'deb.debian.org'),
 )
 
@@ -180,6 +180,19 @@ def tmp_root(state_dir: Path) -> Path:
     registry.private_dir(debian_root(state_dir))
     registry.private_dir(root)
     return root.resolve(strict=True)
+
+
+def short_socket_dir(prefix: str = 'g-') -> Path:
+    """Create a short private 0700 directory under /private/tmp for AF_UNIX sockets.
+
+    macOS Darwin sun_path is capped at 104 bytes; ~/Library/Application Support/...
+    paths easily exceed 104 bytes and fail AF_UNIX bind() with 'path too long'.
+    Only ephemeral Unix domain sockets live here; disks/seeds stay under STATE_DIR.
+    """
+    base = Path('/private/tmp')
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=str(base))).resolve(strict=True)
+    os.chmod(path, 0o700)
+    return path
 
 
 def helper_receipt_path(build_dir: Path) -> Path:
@@ -565,7 +578,15 @@ def import_golden_template(
             })
         return meta
     except Exception:
-        shutil.rmtree(gen_dir, ignore_errors=True)
+        # Never delete gen_dir if current.json already points to it (e.g. fsync failed post-replace).
+        cur_points_here = False
+        try:
+            cur = registry.read_private(gdir / 'current.json')
+            cur_points_here = isinstance(cur, dict) and cur.get('generation') == gen_id
+        except (ValueError, OSError):
+            cur_points_here = True  # Fail safe: don't delete if pointer state is uncertain.
+        if not cur_points_here:
+            shutil.rmtree(gen_dir, ignore_errors=True)
         raise
 
 

@@ -17,6 +17,7 @@ struct Options {
     var seedISOPath: String = ""
     var efiVarsPath: String = ""
     var machineIdPath: String = ""
+    var readyFilePath: String = ""
     var macAddress: String = "52:54:00:12:34:56"
     var cpus: Int = 4
     var memoryMiB: Int = 4096
@@ -59,6 +60,7 @@ func parseArgs() -> Options {
         case "--seed-iso": opts.seedISOPath = nextVal()
         case "--efi-vars": opts.efiVarsPath = nextVal()
         case "--machine-id": opts.machineIdPath = nextVal()
+        case "--ready-file": opts.readyFilePath = nextVal()
         case "--mac": opts.macAddress = nextVal()
         case "--cpus":
             guard let v = Int(nextVal()), v > 0 else {
@@ -110,6 +112,8 @@ final class VMDelegate: NSObject, VZVirtualMachineDelegate {
     }
 }
 
+// Ignore SIGUSR2 immediately at startup so an early graceful-shutdown signal never kills the helper.
+signal(SIGUSR2, SIG_IGN)
 let opts = parseArgs()
 
 do {
@@ -222,10 +226,10 @@ do {
         }
         forceStopRequested = true
         fputs("[GoldDebianVM] \(reason), stopping VM...\n", stderr)
-        vm.stop { _ in exit(0) }
+        // Exit non-zero (143) on forced stop so only genuine guestDidStop() returns exit code 0!
+        vm.stop { _ in exit(143) }
     }
 
-    signal(SIGUSR2, SIG_IGN)
     let sigUsr2 = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
     sigUsr2.setEventHandler { requestGracefulShutdown() }
     sigUsr2.resume()
@@ -246,6 +250,13 @@ do {
         case .success:
             let ms = Int(Date().timeIntervalSince(startTs) * 1000)
             fputs("[GoldDebianVM] VM started via VZEFIBootLoader in \(ms) ms (zero Tart).\n", stderr)
+            if !opts.readyFilePath.isEmpty {
+                FileManager.default.createFile(
+                    atPath: opts.readyFilePath,
+                    contents: Data("READY\n".utf8),
+                    attributes: [.posixPermissions: 0o600]
+                )
+            }
         case .failure(let err):
             fputs("[GoldDebianVM] Failed to start VM: \(err.localizedDescription)\n", stderr)
             exit(1)

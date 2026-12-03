@@ -7,6 +7,7 @@ and strict gvproxy verification. No import side effects.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import errno
 import os
 from pathlib import Path
 import signal
@@ -59,23 +60,34 @@ class DebianController:
         except (ValueError, OSError):
             return None, True
 
-    def _pid_matches(self, pid: object, predicate) -> int | None:
+    def _pid_probe(self, pid: object, predicate) -> tuple[str, int | None]:
+        """Return ('match', pid), ('dead', None), ('other', None), or ('uncertain', None).
+
+        If a PID is alive (kill(0) succeeds or EPERM) yet its argv cannot be read,
+        return ('uncertain', None) so callers fail closed to 'unknown' instead of 'stopped'.
+        """
         if type(pid) is not int or pid <= 1:
-            return None
+            return 'dead', None
         try:
             os.kill(pid, 0)
-        except OSError:
-            return None
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                return 'dead', None
+            return 'uncertain', None
         try:
             argv = process_identity.arguments(pid)
         except (OSError, ValueError):
-            return None
+            return 'uncertain', None
         if not argv:
-            return None
-        return pid if predicate(argv) else None
+            return 'uncertain', None
+        return ('match', pid) if predicate(argv) else ('other', None)
 
-    def _launcher_alive(self, vm_id: str, status: dict) -> int | None:
-        return self._pid_matches(
+    def _pid_matches(self, pid: object, predicate) -> int | None:
+        kind, matched = self._pid_probe(pid, predicate)
+        return matched if kind == 'match' else None
+
+    def _launcher_probe(self, vm_id: str, status: dict) -> tuple[str, int | None]:
+        return self._pid_probe(
             status.get('launcher_pid'),
             lambda argv: (
                 any(Path(a).name == 'debian_launcher.py' for a in argv)
@@ -83,9 +95,9 @@ class DebianController:
             ),
         )
 
-    def _vm_child_alive(self, vm_id: str, status: dict) -> int | None:
+    def _vm_child_probe(self, vm_id: str, status: dict) -> tuple[str, int | None]:
         expected_disk = str(dreg.vm_dir(self.state_dir, vm_id) / 'disk.raw')
-        return self._pid_matches(
+        return self._pid_probe(
             status.get('vm_pid'),
             lambda argv: (
                 any(Path(a).name == artifacts.HELPER_NAME for a in argv)
@@ -107,10 +119,10 @@ class DebianController:
         if corrupt or status is None:
             return 'unknown', {}, None
 
-        launcher_pid = self._launcher_alive(vm_id, status)
-        vm_pid = self._vm_child_alive(vm_id, status)
+        l_kind, launcher_pid = self._launcher_probe(vm_id, status)
+        v_kind, vm_pid = self._vm_child_probe(vm_id, status)
 
-        if launcher_pid is not None:
+        if l_kind == 'match' and launcher_pid is not None:
             st = status.get('state')
             if st == 'stopping':
                 return 'stopping', status, launcher_pid
@@ -118,8 +130,8 @@ class DebianController:
                 return 'starting', status, launcher_pid
             return 'running', status, launcher_pid
 
-        # Launcher not positively identified, yet lock held or GoldDebianVM orphan alive -> unknown!
-        if locked or vm_pid is not None:
+        # Fail closed whenever run.lock is held, helper is alive, OR either recorded PID is alive with unreadable argv!
+        if locked or v_kind in ('match', 'uncertain') or l_kind == 'uncertain':
             return 'unknown', status, None
 
         # Pre-spawn reservation still within grace window (5s) -> starting!
@@ -221,9 +233,15 @@ class DebianController:
         active_phases = ('queued', 'downloading_debian', 'compiling_engine', 'extracting_disk',
                          'installing_desktop_claude', 'importing_golden')
         if phase in active_phases and not self._builder_alive(job):
-            # Allow brief grace for worker spawn right after pre-spawn queued write.
+            # Bounded 15s grace window for pre-spawn queued state (pid=None); never stays stuck forever!
             if phase == 'queued' and job.get('pid') is None:
-                return {**job, 'active': True}
+                started_at = job.get('started_at')
+                try:
+                    age = (datetime.now(timezone.utc) - datetime.fromisoformat(str(started_at))).total_seconds()
+                except ValueError:
+                    age = 999.0
+                if 0 <= age < 15.0:
+                    return {**job, 'active': True}
             return {
                 **job,
                 'phase': 'interrupted',
@@ -307,19 +325,29 @@ class DebianController:
                 'error': None,
             }
             registry.write_private(status_path, job)
-
-            with logfile.open('x', encoding='utf-8') as log:
-                os.chmod(logfile, 0o600)
-                proc = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    cwd=str(self.source_dir),
-                    start_new_session=True,
-                    close_fds=True,
-                )
+            try:
+                with logfile.open('x', encoding='utf-8') as log:
+                    os.chmod(logfile, 0o600)
+                    proc = subprocess.Popen(
+                        argv,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                        cwd=str(self.source_dir),
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+            except OSError as exc:
+                registry.write_private(status_path, {
+                    **job,
+                    'phase': 'failed',
+                    'progress': 0,
+                    'message': '无法启动母镜像构建进程',
+                    'updated_at': datetime.now(timezone.utc).isoformat(),
+                    'error': type(exc).__name__,
+                })
+                raise DebianControllerError('无法启动母镜像构建进程', 'build_spawn_failed', 500) from None
 
             self._emit('debian-golden', 'build', '已启动从零构建 Debian 13 + Claude Desktop 母镜像任务')
             return {'ok': True, 'job': {**job, 'pid': proc.pid, 'active': True}}

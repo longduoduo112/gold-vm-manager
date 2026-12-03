@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import struct
 import sys
 import tempfile
@@ -205,6 +206,53 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
         # P0-6 guard: builder workdir lives under canonical private STATE_DIR/debian/tmp (no /tmp symlink).
         troot = artifacts.tmp_root(self.state_dir)
         self.assertEqual(managed_registry.safe_path(troot, must_exist=True), troot)
+
+    def test_short_socket_dir_binds_real_af_unix_under_darwin_limit(self):
+        # Codex R2 P0 guard: AF_UNIX socket path stays well below Darwin's 104-byte sun_path limit and actually binds.
+        sdir = artifacts.short_socket_dir('gb-')
+        self.addCleanup(lambda: shutil.rmtree(sdir, ignore_errors=True))
+        sock_path = sdir / 'f.sock'
+        self.assertLess(len(str(sock_path).encode('utf-8')), 80)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            sock.bind(str(sock_path))
+        finally:
+            sock.close()
+
+    def test_debian_image_url_is_immutable_dated_release(self):
+        # Claude Code M3 guard: Debian URL must be pinned to a dated archive, never mutable /latest/.
+        self.assertNotIn('/latest/', artifacts.DEBIAN_13_IMAGE.url)
+        self.assertIn('20261130-2678', artifacts.DEBIAN_13_IMAGE.url)
+
+    def test_unreadable_argv_for_live_pid_fails_closed_to_unknown(self):
+        # Codex R2 P0-3 guard: alive PID with unreadable argv must fail closed to 'unknown', never 'stopped'.
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+        vm = ctrl.create_vm({'name': 'uncertain-vm', 'cpus': 2, 'memory_gib': 4})['vm']
+        vdir = dreg.vm_dir(self.state_dir, vm['vm_id'])
+        managed_registry.write_private(vdir / 'status.json', {
+            'version': 1, 'vm_id': vm['vm_id'], 'state': 'running',
+            'launcher_pid': os.getpid(), 'vm_pid': os.getpid(),
+        })
+        with patch.object(debian_engine.process_identity, 'arguments', side_effect=PermissionError('denied')):
+            st = ctrl.state()['vms'][0]
+            self.assertEqual(st['state'], 'unknown')
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx:
+                ctrl.delete_vm('uncertain-vm', {'confirm_name': 'uncertain-vm', 'acknowledge_erase': True})
+            self.assertEqual(ctx.exception.code, 'wrong_state')
+
+    def test_stale_queued_golden_build_with_none_pid_expires_to_interrupted(self):
+        # Codex R2 P1 guard: stale pre-spawn queued record (pid=None) cannot permanently block retries with 409 busy.
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+        managed_registry.private_dir(artifacts.debian_root(self.state_dir))
+        managed_registry.write_private(artifacts.debian_root(self.state_dir) / 'golden-build.json', {
+            'version': 1, 'job_id': 'stale001', 'pid': None, 'phase': 'queued', 'progress': 2,
+            'message': 'queued', 'started_at': '2026-12-01T00:00:00+00:00',
+            'updated_at': '2026-12-01T00:00:00+00:00', 'error': None,
+        })
+        st = ctrl.golden_build_status()
+        self.assertEqual(st['phase'], 'interrupted')
+        self.assertFalse(st['active'])
 
     def test_generational_golden_publish_preserves_previous_on_failure(self):
         # P0-7 guard: generational publish + failed second import preserves gen1 intact.
