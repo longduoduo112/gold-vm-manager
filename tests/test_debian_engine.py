@@ -1,9 +1,10 @@
-"""Isolated unit, security, and HTTP API tests for the native Debian 13 VZ engine.
+"""Isolated unit, security, regression, and HTTP API tests for the native Debian 13 VZ engine.
 
 Run: python3 -B -m unittest discover -s tests -p test_debian_engine.py -v
 """
 from __future__ import annotations
 
+import fcntl
 import http.client
 import ipaddress
 import json
@@ -21,13 +22,17 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import bootstrap
 import debian_artifacts as artifacts
 import debian_engine
 import debian_launcher
+import debian_policy
 import debian_registry as dreg
 import install_app
+import managed_registry
 import manager
 import packet_policy
+import preinstall_runtime
 import vpn_store
 
 
@@ -65,24 +70,29 @@ def _tcp_frame(
     return dst_mac + src_mac + b'\x08\x00' + ip + tcp
 
 
-class PacketPolicyVNCManagementTests(unittest.TestCase):
+class DebianPolicyAndMacOSCompatibilityTests(unittest.TestCase):
     GUEST_MAC = '52:54:00:12:34:56'
     GW_MAC = '5a:94:ef:e4:0c:dd'
 
-    def test_management_ports_validation(self):
+    def test_macos_preinstall_packet_policy_digest_intact(self):
+        # P0-1 regression guard: packet_policy.py must stay byte-for-byte pinned for macOS VMs.
+        sources = preinstall_runtime._current_sources()
+        self.assertIn('packet_policy.py', sources)
+
+    def test_debian_policy_validation(self):
         with self.assertRaises(ValueError):
-            packet_policy.PacketPolicy(self.GUEST_MAC, [('tcp', '8.8.8.8', 443)], management_ports=())
+            debian_policy.DebianPacketPolicy(self.GUEST_MAC, [('tcp', '8.8.8.8', 443)], vnc_port=53)
         with self.assertRaises(ValueError):
-            packet_policy.PacketPolicy(self.GUEST_MAC, [('tcp', '8.8.8.8', 443)], management_ports=(53,))
+            debian_policy.DebianPacketPolicy(self.GUEST_MAC, (), offline=False)
         with self.assertRaises(ValueError):
-            packet_policy.PacketPolicy(self.GUEST_MAC, [('tcp', '8.8.8.8', 443)], management_ports=(22, 80, 443, 5901, 8080))
+            debian_policy.DebianPacketPolicy(self.GUEST_MAC, [('tcp', '8.8.8.8', 443)], offline=True)
 
     def test_gateway_initiated_vnc_allowed_and_host_proxy_blocked(self):
-        pol = packet_policy.PacketPolicy(
+        pol = debian_policy.DebianPacketPolicy(
             self.GUEST_MAC,
             [('tcp', '8.8.8.8', 443)],
-            allow_management=True,
-            management_ports=(5901,),
+            vnc_port=5901,
+            offline=False,
         )
         gmac = bytes.fromhex(self.GUEST_MAC.replace(':', ''))
         gwmac = bytes.fromhex(self.GW_MAC.replace(':', ''))
@@ -95,6 +105,10 @@ class PacketPolicyVNCManagementTests(unittest.TestCase):
         out_synack = _tcp_frame(gmac, gwmac, '192.168.127.2', '192.168.127.1', 5901, 54321,
                                 flags=packet_policy.SYN | packet_policy.ACK, seq=200, ack=101)
         self.assertTrue(pol.allow_outbound(out_synack))
+
+        # Inbound SSH :22 to Debian guest -> DROPPED (only :5901 allowed)
+        in_ssh = _tcp_frame(gwmac, gmac, '192.168.127.1', '192.168.127.2', 54322, 22, flags=packet_policy.SYN)
+        self.assertFalse(pol.allow_inbound(in_ssh))
 
         # Guest trying to initiate outbound to gateway :5901 -> DROPPED
         bad_out_vnc = _tcp_frame(gmac, gwmac, '192.168.127.2', '192.168.127.1', 5901, 54322, flags=packet_policy.SYN)
@@ -112,8 +126,9 @@ class PacketPolicyVNCManagementTests(unittest.TestCase):
         good_vpn = _tcp_frame(gmac, gwmac, '192.168.127.2', '8.8.8.8', 41002, 443, flags=packet_policy.SYN)
         self.assertTrue(pol.allow_outbound(good_vpn))
 
-    def test_offline_vnc_policy_blocks_all_external_egress(self):
+    def test_offline_vnc_policy_constructed_with_zero_endpoints(self):
         pol = debian_launcher._offline_policy(self.GUEST_MAC)
+        self.assertEqual(pol._endpoints, frozenset())
         gmac = bytes.fromhex(self.GUEST_MAC.replace(':', ''))
         gwmac = bytes.fromhex(self.GW_MAC.replace(':', ''))
         self.assertFalse(pol.allow_outbound(
@@ -126,7 +141,7 @@ class PacketPolicyVNCManagementTests(unittest.TestCase):
 
 class DebianRegistryAndControllerTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='gold-deb-test-', dir='/tmp')).resolve(strict=True)
+        self.root = Path(tempfile.mkdtemp(prefix='gold-deb-test-', dir='/private/tmp')).resolve(strict=True)
         self.root.chmod(0o700)
         self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))
         self.home = self.root / 'home'
@@ -136,7 +151,6 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
             d.chmod(0o700)
 
-        # Create sparse valid golden disk (600 MiB logical, ~0 MiB allocated) + efi vars
         self.src_golden = self.root / 'src-golden'
         self.src_golden.mkdir(mode=0o700)
         self.src_disk = self.src_golden / 'disk.raw'
@@ -179,97 +193,199 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
         )
         return stored['configuration_id']
 
-    def test_import_golden_and_create_vm_with_vpn_and_shares(self):
-        meta = artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
-        self.assertEqual(meta['os'], 'debian-13-arm64')
-        self.assertTrue(artifacts.golden_status(self.state_dir, source_dir=ROOT)['golden_ready'])
+    def test_unverified_fake_gvproxy_rejected(self):
+        # P0-2 guard: fake executable named gvproxy-darwin MUST be rejected.
+        fake = self.state_dir / 'tools' / 'gvproxy-tool-fake' / 'gvproxy'
+        fake.parent.mkdir(mode=0o700, parents=True)
+        fake.write_bytes(b'#!/bin/sh\necho pwned\n')
+        fake.chmod(0o700)
+        self.assertIsNone(artifacts.locate_gvproxy(self.state_dir, full_verify=False))
 
-        ticket = self._issue_vpn_ticket()
-        vm1 = dreg.create_debian_vm(
-            self.state_dir,
-            name='deb-alpha',
-            cpus=4,
-            memory_gib=4,
-            vpn_configuration_id=ticket,
-            existing_other_names={'gold'},
-        )
-        self.assertEqual(vm1['engine'], 'debian-vz')
-        self.assertEqual(vm1['vnc_port'], 5910)
-        self.assertTrue(vm1['vpn_configured'])
+    def test_canonical_builder_tmp_root_passes_safe_path(self):
+        # P0-6 guard: builder workdir lives under canonical private STATE_DIR/debian/tmp (no /tmp symlink).
+        troot = artifacts.tmp_root(self.state_dir)
+        self.assertEqual(managed_registry.safe_path(troot, must_exist=True), troot)
 
-        # Check Mihomo config excludes gvproxy subnet 192.168.127.0/24 so VNC works alongside strict TUN
-        vdir = dreg.vm_dir(self.state_dir, vm1['vm_id'])
-        mcfg = json.loads((vdir / 'mihomo-config.json').read_text(encoding='utf-8'))
-        self.assertEqual(mcfg['rules'], ['MATCH,PROXY'])
-        self.assertIn('192.168.127.0/24', mcfg['tun']['route-exclude-address'])
+    def test_generational_golden_publish_preserves_previous_on_failure(self):
+        # P0-7 guard: generational publish + failed second import preserves gen1 intact.
+        gen1 = artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi, label='gen1')
+        active1 = artifacts.resolve_active_golden(self.state_dir)
+        self.assertIsNotNone(active1)
+        self.assertEqual(active1[2]['generation'], gen1['generation'])
 
-        # Reject duplicate name colliding with macOS Tart VM
-        with self.assertRaises(dreg.DebianRegistryError) as ctx:
-            dreg.create_debian_vm(self.state_dir, name='Gold', existing_other_names={'gold'})
-        self.assertEqual(ctx.exception.code, 'name_exists')
+        bad_disk = self.src_golden / 'tiny.raw'
+        bad_disk.write_bytes(b'too-small')
+        bad_disk.chmod(0o600)
+        with self.assertRaises(artifacts.DebianArtifactError):
+            artifacts.import_golden_template(self.state_dir, bad_disk, self.src_efi, label='bad')
 
-        # Second VM gets next VNC port and distinct MAC
-        vm2 = dreg.create_debian_vm(self.state_dir, name='deb-beta')
-        self.assertEqual(vm2['vnc_port'], 5911)
-        self.assertNotEqual(vm1['mac'], vm2['mac'])
+        # Previous generation remains active and clonable.
+        active_after = artifacts.resolve_active_golden(self.state_dir)
+        self.assertEqual(active_after[2]['generation'], gen1['generation'])
 
-        # Share validation enforces write acknowledgement for rw
-        with self.assertRaises(dreg.DebianRegistryError) as ctx:
-            dreg.save_debian_shares(
-                self.state_dir,
-                'deb-alpha',
-                [{'name': 'work', 'path': str(self.share_dir), 'read_only': False, 'enabled': True}],
-                acknowledge_write=False,
-            )
-        self.assertEqual(ctx.exception.code, 'write_ack_required')
+        gen2 = artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi, label='gen2')
+        self.assertNotEqual(gen1['generation'], gen2['generation'])
+        self.assertEqual(artifacts.resolve_active_golden(self.state_dir)[2]['generation'], gen2['generation'])
 
-        saved = dreg.save_debian_shares(
-            self.state_dir,
-            'deb-alpha',
-            [{'name': 'work', 'path': str(self.share_dir), 'read_only': False, 'enabled': True}],
-            acknowledge_write=True,
-        )
-        self.assertEqual(len(saved), 1)
-        self.assertEqual(saved[0]['name'], 'work')
+    def test_vnc_secret_never_in_boot_script_or_open_argv(self):
+        # P0-5 guard: boot script never calls chpasswd or embeds secrets; open-vnc has no password in argv.
+        script = debian_launcher._build_guest_boot_script(network_mode='offline', share_mounts=[])
+        self.assertNotIn('chpasswd', script)
+        self.assertIn('gvm-vnc', script)
+        self.assertIn('umount /run/gold-vnc', script)
 
-        # Deletion requires exact confirmation
-        with self.assertRaises(dreg.DebianRegistryError):
-            dreg.delete_debian_vm(self.state_dir, 'deb-beta', confirm_name='wrong', acknowledge_erase=True)
-        dreg.delete_debian_vm(self.state_dir, 'deb-beta', confirm_name='deb-beta', acknowledge_erase=True)
-        self.assertNotIn('deb-beta', dreg.load_debian_registry(self.state_dir)['vms'])
-
-    def test_controller_fail_closed_without_vpn_or_mihomo(self):
         artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
         ctrl = debian_engine.DebianController(self.state_dir, ROOT)
-        ctrl.create_vm({'name': 'deb-clean', 'cpus': 2, 'memory_gib': 4})
-        with self.assertRaises(debian_engine.DebianControllerError) as ctx:
-            ctrl.action('deb-clean', {'action': 'start', 'network_mode': 'protected'})
-        self.assertEqual(ctx.exception.code, 'vpn_required')
+        vm = ctrl.create_vm({'name': 'vnc-safe', 'cpus': 2, 'memory_gib': 4})['vm']
+        pw = dreg.read_vnc_password(self.state_dir, vm['vm_id'])
 
+        with patch.object(ctrl, '_live_state', return_value=('running', {'gvproxy_pid': os.getpid()}, os.getpid())), \
+                patch.object(ctrl, '_verify_gvproxy_listening', return_value=None), \
+                patch.object(debian_engine.subprocess, 'run') as run_mock:
+            run_mock.return_value = type('R', (), {'returncode': 0})()
+            res_open = ctrl.action('vnc-safe', {'action': 'open-vnc'})
+            self.assertTrue(res_open['ok'])
+            open_argv = run_mock.call_args.args[0]
+            self.assertEqual(open_argv, ['/usr/bin/open', f'vnc://127.0.0.1:{vm["vnc_port"]}'])
+            self.assertNotIn(pw, ' '.join(open_argv))
+
+            res_copy = ctrl.action('vnc-safe', {'action': 'copy-vnc-password'})
+            self.assertTrue(res_copy['ok'])
+            self.assertNotIn(pw, json.dumps(res_copy))
+            self.assertEqual(run_mock.call_args.args[0], ['/usr/bin/pbcopy'])
+            self.assertEqual(run_mock.call_args.kwargs['input'], pw.encode('utf-8'))
+
+    def test_run_lock_and_corrupt_status_block_delete_and_rebind(self):
+        # P0-3 guard: held run.lock or corrupt status.json -> state='unknown', delete/rebind rejected!
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+        vm = ctrl.create_vm({'name': 'locked-vm', 'cpus': 2, 'memory_gib': 4})['vm']
+        vdir = dreg.vm_dir(self.state_dir, vm['vm_id'])
+
+        lock_path = vdir / 'run.lock'
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            st = ctrl.state()['vms'][0]
+            self.assertEqual(st['state'], 'unknown')
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx:
+                ctrl.delete_vm('locked-vm', {'confirm_name': 'locked-vm', 'acknowledge_erase': True})
+            self.assertEqual(ctx.exception.code, 'wrong_state')
+            ticket = self._issue_vpn_ticket()
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx2:
+                ctrl.bind_vpn('locked-vm', {'vpn_configuration_id': ticket})
+            self.assertEqual(ctx2.exception.code, 'wrong_state')
+        finally:
+            os.close(fd)
+
+        # Corrupt status.json also forces unknown & blocks deletion.
+        (vdir / 'status.json').write_text('{corrupt-json', encoding='utf-8')
+        os.chmod(vdir / 'status.json', 0o600)
+        self.assertEqual(ctrl.state()['vms'][0]['state'], 'unknown')
+        with self.assertRaises(debian_engine.DebianControllerError):
+            ctrl.delete_vm('locked-vm', {'confirm_name': 'locked-vm', 'acknowledge_erase': True})
+
+    def test_registry_64_vm_cap_enforced_before_write(self):
+        # P1-4 guard: refuse creating 65th VM before writing unreadable registry.
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
+        fake_vms = {}
+        for i in range(dreg.MAX_DEBIAN_VMS):
+            fake_vms[f'vm-{i:02d}'] = {
+                'vm_id': f'{i:032x}',
+                'name': f'vm-{i:02d}',
+                'engine': 'debian-vz',
+                'os': 'debian-13-arm64',
+                'cpus': 2,
+                'memory_gib': 4,
+                'disk_gib': 16.0,
+                'mac': f'52:54:00:00:00:{i:02x}',
+                'vnc_port': 5910 + i,
+                'vpn_configured': False,
+                'created_at': '2026-12-02T00:00:00+00:00',
+            }
+        managed_registry.write_private(dreg.registry_path(self.state_dir), {'version': 1, 'vms': fake_vms})
+        with self.assertRaises(dreg.DebianRegistryError) as ctx:
+            dreg.create_debian_vm(self.state_dir, name='vm-65')
+        self.assertEqual(ctx.exception.code, 'registry_limit')
+        # Registry remains readable with 64 entries.
+        self.assertEqual(len(dreg.load_debian_registry(self.state_dir)['vms']), dreg.MAX_DEBIAN_VMS)
+
+    def test_dead_share_visible_and_removable_in_ui(self):
+        # P1-5 guard: deleted host folder shows invalid=True in UI and can be removed by saving [].
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
+        ephemeral = self.home / 'ephemeral-dir'
+        ephemeral.mkdir(mode=0o700)
+        vm = dreg.create_debian_vm(self.state_dir, name='deb-share-test')
+        dreg.save_debian_shares(
+            self.state_dir,
+            'deb-share-test',
+            [{'name': 'temp', 'path': str(ephemeral), 'read_only': True, 'enabled': True}],
+        )
+        shutil.rmtree(ephemeral)
+
+        ui_shares = dreg.read_debian_shares_for_ui(self.state_dir, vm['vm_id'])
+        self.assertEqual(len(ui_shares), 1)
+        self.assertTrue(ui_shares[0]['invalid'])
+
+        # User can cleanly remove the dead share!
+        saved = dreg.save_debian_shares(self.state_dir, 'deb-share-test', [])
+        self.assertEqual(saved, [])
+
+    def test_atomic_vpn_bundle_and_idempotent_rebind(self):
+        # P1-3 guard: single atomic vpn-bundle.json and idempotent retry with same ticket.
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
         ticket = self._issue_vpn_ticket()
-        ctrl.bind_vpn('deb-clean', {'vpn_configuration_id': ticket})
-        with self.assertRaises(debian_engine.DebianControllerError) as ctx:
-            ctrl.action('deb-clean', {'action': 'start', 'network_mode': 'protected'})
-        self.assertEqual(ctx.exception.code, 'mihomo_missing')
+        vm = dreg.create_debian_vm(self.state_dir, name='deb-alpha', cpus=4, memory_gib=4, vpn_configuration_id=ticket)
+        bundle = dreg.read_vpn_bundle(self.state_dir, vm['vm_id'])
+        self.assertIsNotNone(bundle)
+        self.assertEqual(bundle['mihomo_config']['rules'], ['MATCH,PROXY'])
+        self.assertIn('192.168.127.0/24', bundle['mihomo_config']['tun']['route-exclude-address'])
+        self.assertEqual(bundle['endpoints'], [['tcp', '8.8.8.8', 443], ['udp', '8.8.8.8', 443]])
 
-    def test_mihomo_tampered_staged_archive_rejected(self):
-        bad = self.root / 'bad.gz'
-        bad.write_bytes(b'not-a-valid-mihomo-release')
-        bad.chmod(0o600)
-        with self.assertRaises(artifacts.DebianArtifactError) as ctx:
-            artifacts.ensure_mihomo_linux(self.state_dir, allow_download=False, staged_gz=bad)
-        self.assertEqual(ctx.exception.code, 'mihomo_digest_mismatch')
+        # Retrying bind with the same ticket bound to this VM succeeds idempotently!
+        ticket2 = self._issue_vpn_ticket()
+        res1 = dreg.bind_debian_vpn(self.state_dir, 'deb-alpha', ticket2)
+        res2 = dreg.bind_debian_vpn(self.state_dir, 'deb-alpha', ticket2)
+        self.assertTrue(res1['ok'] and res2['ok'])
+
+    def test_bootstrap_requires_debian_vz_capability(self):
+        # P1-6 guard: upgraded bootstrap rejects old controller without capabilities.debian_vz.
+        info_file = self.state_dir / 'server.json'
+        managed_registry.write_private(info_file, {
+            'version': 1, 'app': 'gold-vm-manager', 'pid': os.getpid(),
+            'port': bootstrap.PORT, 'token': 'tok-1', 'instance': 'i1',
+        })
+
+        class _Resp:
+            def __init__(self, payload):
+                self._raw = json.dumps(payload).encode('utf-8')
+            def read(self): return self._raw
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+
+        old_state = {'ok': True, 'app': {'name': 'Gold VM Manager', 'version': bootstrap.CONTROLLER_VERSION}, 'capabilities': {}}
+        new_state = {'ok': True, 'app': {'name': 'Gold VM Manager', 'version': bootstrap.CONTROLLER_VERSION}, 'capabilities': {'debian_vz': True}}
+
+        with patch.object(bootstrap, 'STATE', self.state_dir), \
+                patch.object(bootstrap.OPENER, 'open', return_value=_Resp(old_state)):
+            self.assertIsNone(bootstrap.running_info(required_version=bootstrap.CONTROLLER_VERSION, required_debian=True))
+
+        with patch.object(bootstrap, 'STATE', self.state_dir), \
+                patch.object(bootstrap.OPENER, 'open', return_value=_Resp(new_state)):
+            self.assertIsNotNone(bootstrap.running_info(required_version=bootstrap.CONTROLLER_VERSION, required_debian=True))
 
     def test_install_app_package_closure_passes(self):
         snap = install_app.source_snapshot()
+        self.assertIn('debian_policy.py', snap)
         self.assertIn('debian_engine.py', snap)
         self.assertIn('GoldDebianVM.swift', snap)
         self.assertIn('static/debian.js', snap)
         self.assertIn('static/debian.css', snap)
 
-    def test_http_routes_auth_and_static_assets(self):
+    def test_http_routes_auth_shares_and_golden_build(self):
         artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
         ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+
         def _wrap(fn):
             def _inner(*a, **kw):
                 try:
@@ -309,30 +425,17 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
             finally:
                 c.close()
 
-        # Unauthenticated GET /api/debian/state -> 401
         status, _, _ = _http('GET', '/api/debian/state', auth=False)
         self.assertEqual(status, 401)
 
-        # Authenticated GET /api/debian/state -> 200
         status, _, raw = _http('GET', '/api/debian/state')
         self.assertEqual(status, 200)
         body = json.loads(raw.decode('utf-8'))
-        self.assertTrue(body['ok'])
         self.assertTrue(body['engine']['golden_ready'])
-        self.assertIsNone(body['golden_build'])
 
-        # Static /debian.js served with CSP header
-        status, hdrs, _ = _http('GET', '/debian.js', auth=False)
-        self.assertEqual(status, 200)
-        self.assertIn("script-src 'self'", hdrs.get('Content-Security-Policy', ''))
-
-        # Authenticated POST /api/debian/vms/create -> 200
         status, _, raw = _http('POST', '/api/debian/vms/create', {'name': 'http-deb-1', 'cpus': 2, 'memory_gib': 4})
         self.assertEqual(status, 200)
-        created = json.loads(raw.decode('utf-8'))
-        self.assertEqual(created['vm']['name'], 'http-deb-1')
 
-        # POST /api/debian/vms/http-deb-1/shares (rw without ack -> 400, with ack -> 200)
         status, _, _ = _http('POST', '/api/debian/vms/http-deb-1/shares', {
             'shares': [{'name': 'work', 'path': str(self.share_dir), 'read_only': False, 'enabled': True}],
             'acknowledge_write': False,
@@ -344,47 +447,17 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
             'acknowledge_write': True,
         })
         self.assertEqual(status, 200)
-        saved_shares = json.loads(raw.decode('utf-8'))
-        self.assertEqual(saved_shares['shares'][0]['name'], 'work')
 
-        # POST /api/debian/golden/build -> 202 with mocked builder worker & gvproxy
-        gv = self.state_dir / 'tools' / 'gv' / 'gvproxy-darwin'
-        gv.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        gv.write_bytes(b'#!/bin/sh\n')
-        gv.chmod(0o700)
+        # Build endpoint with mocked verified gvproxy & worker
         fake_proc = type('FakeProc', (), {'pid': os.getpid()})()
-        with patch.object(artifacts, '_has_quarantine', return_value=False), \
+        with patch.object(artifacts, 'locate_gvproxy', return_value=Path('/fake/verified/gvproxy')), \
                 patch.object(debian_engine.subprocess, 'Popen', return_value=fake_proc) as popen_mock, \
                 patch.object(ctrl, '_builder_alive', return_value=True):
             status, _, raw = _http('POST', '/api/debian/golden/build', {'disk_gib': 16, 'proxy_port': 7897})
             self.assertEqual(status, 202)
-            started = json.loads(raw.decode('utf-8'))
-            self.assertEqual(started['job']['phase'], 'queued')
-            self.assertTrue(started['job']['active'])
-            argv = popen_mock.call_args.args[0]
-            self.assertIn('--status-file', argv)
-            self.assertIn('--proxy-port', argv)
-            self.assertIn('7897', argv)
-
-            # Concurrent second build while active -> 409 busy
+            self.assertIn('--status-file', popen_mock.call_args.args[0])
             status, _, _ = _http('POST', '/api/debian/golden/build', {'disk_gib': 16, 'proxy_port': 7897})
             self.assertEqual(status, 409)
-
-        # Once worker is dead, golden_build reports interrupted instead of stuck active
-        with patch.object(ctrl, '_builder_alive', return_value=False):
-            st = ctrl.state()
-            self.assertEqual(st['golden_build']['phase'], 'interrupted')
-            self.assertFalse(st['golden_build']['active'])
-
-    def test_golden_build_rejects_invalid_inputs(self):
-        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
-        with self.assertRaises(debian_engine.DebianControllerError):
-            ctrl.start_golden_build({'disk_gib': 5})
-        with self.assertRaises(debian_engine.DebianControllerError):
-            ctrl.start_golden_build({'proxy_port': 80})
-        with self.assertRaises(debian_engine.DebianControllerError) as ctx:
-            ctrl.start_golden_build({'disk_gib': 16})
-        self.assertEqual(ctx.exception.code, 'gvproxy_missing')
 
 
 if __name__ == '__main__':

@@ -19,7 +19,7 @@ CONTROLLER_VERSION='1.5.3'
 OPENER=build_opener(ProxyHandler({}))
 
 
-def running_info(*, required_version=None, required_star=False):
+def running_info(*, required_version=None, required_star=False, required_debian=False):
     path=STATE/'server.json'
     if path.is_symlink() or not path.exists():return None
     try:
@@ -36,6 +36,7 @@ def running_info(*, required_version=None, required_star=False):
         if type(data) is not dict or type(data.get('app')) is not dict:return None
         if data.get('ok') is not True or data['app'].get('name')!='Gold VM Manager':return None
         if required_version is not None and data['app'].get('version') != required_version:return None
+        if required_debian and not (isinstance(data.get('capabilities'), dict) and data['capabilities'].get('debian_vz') is True):return None
         if required_star:
             req=Request(base+'/api/project-star',headers={'Authorization':'Bearer '+info['token'],'Origin':base})
             with OPENER.open(req,timeout=3) as response:feature=json.load(response)
@@ -50,7 +51,7 @@ def main():
     STATE.mkdir(parents=True,mode=0o700,exist_ok=True)
     s=STATE.stat()
     if s.st_uid!=os.getuid() or s.st_mode&0o077:raise SystemExit('Application state must be private')
-    info=running_info(required_version=CONTROLLER_VERSION,required_star=True)
+    info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True)
     if info is None:
         test=socket.socket()
         test.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
@@ -69,7 +70,7 @@ def main():
                              stderr=subprocess.STDOUT,start_new_session=True,close_fds=True)
         deadline=time.monotonic()+12
         while time.monotonic()<deadline:
-            info=running_info(required_version=CONTROLLER_VERSION,required_star=True)
+            info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True)
             if info:break
             time.sleep(.2)
         if info is None:raise SystemExit('Controller did not become ready; see private controller.log')

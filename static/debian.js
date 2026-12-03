@@ -4,6 +4,7 @@
   const TOKEN_KEY = 'gold-vm-manager-token';
   const POLL_MS = 3000;
   let lastData = null;
+  let pollError = '';
   let busy = false;
 
   function el(tag, className, text) {
@@ -61,7 +62,6 @@
     return b;
   }
 
-  // Reusable in-app <dialog> modal (avoids window.prompt / window.confirm per API_CONTRACT.md).
   function openModal({ eyebrow, title, description, fields = [], submitLabel = '确认', danger = false, onSubmit }) {
     const dialog = el('dialog', 'modal share-modal');
     const form = el('form', '');
@@ -149,6 +149,135 @@
     dialog.showModal();
   }
 
+  function openBindVPNModal(vm) {
+    const dialog = el('dialog', 'modal share-modal');
+    const form = el('form', '');
+    form.noValidate = true;
+
+    const head = el('div', 'modal-heading');
+    const headLeft = el('div', '');
+    headLeft.append(el('div', 'eyebrow', 'ISOLATED VPN POLICY'), el('h2', '', `为「${vm.name}」绑定独立 VPN 节点`));
+    const closeBtn = el('button', 'icon-button', '×');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', '关闭对话框');
+    head.append(headLeft, closeBtn);
+    form.append(head);
+
+    form.append(el('p', 'modal-description', '提交本机 Clash YAML 绝对路径，由 vpn_store 校验并原子保存 Mihomo 配置与固定端点；启动时由 DebianPacketPolicy 硬锁出口。'));
+
+    const pathField = el('div', 'field');
+    pathField.append(el('label', '', '本机 Clash YAML 绝对路径'));
+    const pathInput = el('input', '');
+    pathInput.placeholder = '/Users/.../node.yaml';
+    pathInput.autocomplete = 'off';
+    pathInput.spellcheck = false;
+    pathField.append(pathInput, el('small', '', '文件仅在本地解析校验，不会上传或暴露凭据'));
+
+    const resolveLabel = el('label', 'checkbox-label');
+    const resolveInput = el('input', '');
+    resolveInput.type = 'checkbox';
+    resolveInput.checked = false;
+    resolveLabel.append(resolveInput, el('span', '', '允许在本机进行一次性 DNS 解析，将节点域名固定为公网 IPv4（若节点已是 IP 可不勾选）'));
+
+    const warnBox = el('div', 'write-warning');
+    warnBox.hidden = true;
+    const warnTitle = el('strong', '', '校验提示：以下配置已自动归一化为安全隔离策略');
+    const warnList = el('ul', '');
+    const normLabel = el('label', 'checkbox-label');
+    const normInput = el('input', '');
+    normInput.type = 'checkbox';
+    normLabel.append(normInput, el('span', '', '我已知晓上述策略替换，确认绑定此节点配置'));
+    warnBox.append(warnTitle, warnList, normLabel);
+
+    const errorEl = el('p', 'form-error', '');
+    errorEl.hidden = true;
+    errorEl.setAttribute('role', 'alert');
+
+    const footer = el('div', 'modal-footer');
+    const cancelBtn = el('button', 'button button-secondary', '取消');
+    cancelBtn.type = 'button';
+    const submitBtn = el('button', 'button button-primary', '校验并绑定');
+    submitBtn.type = 'submit';
+    footer.append(cancelBtn, submitBtn);
+
+    form.append(pathField, resolveLabel, warnBox, errorEl, footer);
+    dialog.append(form);
+    document.body.append(dialog);
+
+    let pendingTicket = null;
+
+    function close() {
+      if (dialog.open) dialog.close();
+      dialog.remove();
+    }
+
+    closeBtn.addEventListener('click', close);
+    cancelBtn.addEventListener('click', close);
+    pathInput.addEventListener('input', () => {
+      pendingTicket = null;
+      warnBox.hidden = true;
+      normInput.checked = false;
+    });
+    resolveInput.addEventListener('change', () => {
+      pendingTicket = null;
+      warnBox.hidden = true;
+      normInput.checked = false;
+    });
+    dialog.addEventListener('cancel', (ev) => {
+      ev.preventDefault();
+      close();
+    });
+
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      errorEl.hidden = true;
+      const p = pathInput.value.trim();
+      if (!p) {
+        errorEl.textContent = '请填写 Clash YAML 绝对路径';
+        errorEl.hidden = false;
+        return;
+      }
+      submitBtn.disabled = true;
+      try {
+        if (!pendingTicket) {
+          const validated = await req('/api/preinstall/vpn/validate', 'POST', {
+            submission: { input_mode: 'yaml_path', path: p },
+            allow_resolve: Boolean(resolveInput.checked),
+          });
+          const warnings = validated.summary?.warnings || [];
+          if (validated.summary?.normalization_required && warnings.length) {
+            pendingTicket = validated.configuration_id;
+            warnList.replaceChildren();
+            for (const w of warnings) warnList.append(el('li', '', w));
+            warnBox.hidden = false;
+            submitBtn.textContent = '确认并绑定';
+            submitBtn.disabled = false;
+            return;
+          }
+          pendingTicket = validated.configuration_id;
+        } else if (!normInput.checked) {
+          errorEl.textContent = '请先勾选确认上方归一化策略替换提示';
+          errorEl.hidden = false;
+          submitBtn.disabled = false;
+          return;
+        }
+
+        await req(`/api/debian/vms/${encodeURIComponent(vm.name)}/vpn`, 'POST', {
+          vpn_configuration_id: pendingTicket,
+        });
+        showNotice(`已为「${vm.name}」原子绑定独立 VPN 节点并启用硬锁`);
+        await refresh();
+        close();
+      } catch (err) {
+        errorEl.textContent = err.message || '绑定 VPN 节点失败';
+        errorEl.hidden = false;
+        submitBtn.disabled = false;
+      }
+    });
+
+    dialog.showModal();
+  }
+
   function openSharesModal(vm) {
     const dialog = el('dialog', 'modal share-modal');
     const form = el('form', '');
@@ -163,7 +292,7 @@
     head.append(headLeft, closeBtn);
     form.append(head);
 
-    form.append(el('p', 'modal-description', '通过 VirtioFS 挂载到 Debian 客机 /mnt/shared/<名称>。不会创建或删除宿主机原目录；变更在下次启动时生效。'));
+    form.append(el('p', 'modal-description', '通过 VirtioFS 挂载到 Debian 客机 /mnt/shared/<名称>。不会创建或删除宿主机原目录；变更在下次启动时生效。若宿主机目录已移走，可直接移除失效条目。'));
 
     const draft = (Array.isArray(vm.shares) ? vm.shares : []).map((s) => ({
       id: s.id || undefined,
@@ -171,9 +300,11 @@
       path: s.path,
       read_only: Boolean(s.read_only),
       enabled: s.enabled !== false,
+      invalid: Boolean(s.invalid),
+      invalid_reason: s.invalid_reason || '',
     }));
     const originalRW = new Set(
-      draft.filter((s) => s.enabled && !s.read_only).map((s) => `${s.path}\0${s.name}`),
+      draft.filter((s) => s.enabled && !s.read_only && !s.invalid).map((s) => `${s.path}\0${s.name}`),
     );
 
     const listEl = el('div', 'debian-share-list');
@@ -201,20 +332,25 @@
         draft.forEach((item, idx) => {
           const row = el('div', 'debian-share-row');
           const info = el('div', 'debian-share-info');
+          const suffix = item.invalid ? '（宿主机路径已失效，请移除）' : (item.enabled ? '' : '（已停用）');
           info.append(
-            el('strong', '', `${item.name} · ${item.read_only ? '只读' : '读写'}${item.enabled ? '' : '（已停用）'}`),
+            el('strong', '', `${item.name} · ${item.read_only ? '只读' : '读写'}${suffix}`),
             el('span', 'debian-share-path', `${item.path} → /mnt/shared/${item.name}`),
           );
           const rowActions = el('div', 'debian-share-row-actions');
+          if (!item.invalid) {
+            rowActions.append(
+              btn(item.read_only ? '改为读写' : '改为只读', 'button button-secondary', () => {
+                item.read_only = !item.read_only;
+                renderDraft();
+              }),
+              btn(item.enabled ? '停用' : '启用', 'button button-secondary', () => {
+                item.enabled = !item.enabled;
+                renderDraft();
+              }),
+            );
+          }
           rowActions.append(
-            btn(item.read_only ? '改为读写' : '改为只读', 'button button-secondary', () => {
-              item.read_only = !item.read_only;
-              renderDraft();
-            }),
-            btn(item.enabled ? '停用' : '启用', 'button button-secondary', () => {
-              item.enabled = !item.enabled;
-              renderDraft();
-            }),
             btn('移除', 'button button-secondary', () => {
               draft.splice(idx, 1);
               renderDraft();
@@ -267,7 +403,7 @@
         addError.hidden = false;
         return;
       }
-      draft.push({ name: n, path: p, read_only: modeSelect.value !== 'rw', enabled: true });
+      draft.push({ name: n, path: p, read_only: modeSelect.value !== 'rw', enabled: true, invalid: false });
       nameInput.value = '';
       pathInput.value = '';
       modeSelect.value = 'ro';
@@ -307,6 +443,11 @@
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       errorEl.hidden = true;
+      if (draft.some((s) => s.invalid)) {
+        errorEl.textContent = '请先移除已失效的宿主机目录再保存';
+        errorEl.hidden = false;
+        return;
+      }
       if (needsWriteAck() && !ackInput.checked) {
         errorEl.textContent = '请先勾选读写风险确认后再保存';
         errorEl.hidden = false;
@@ -340,9 +481,11 @@
     if (!currentToken()) return;
     try {
       lastData = await req('/api/debian/state');
+      pollError = '';
       render();
-    } catch (_) {
-      // Main connection banner reports auth/disconnect issues.
+    } catch (err) {
+      pollError = err.message || '无法刷新 Debian 引擎状态';
+      render();
     }
   }
 
@@ -351,8 +494,12 @@
     busy = true;
     render();
     try {
-      await req('/api/debian/golden/prepare', 'POST', { mode: 'ensure-tools', download_mihomo: true });
-      showNotice('已编译 GoldDebianVM 原生引擎并校验 Linux ARM64 Mihomo 核心');
+      await req('/api/debian/golden/prepare', 'POST', {
+        mode: 'ensure-tools',
+        download_mihomo: true,
+        download_gvproxy: true,
+      });
+      showNotice('已编译 GoldDebianVM、验签 Red Hat gvproxy 并校验 Linux ARM64 Mihomo');
       await refresh();
     } catch (err) {
       showNotice(err.message, true);
@@ -366,10 +513,10 @@
     openModal({
       eyebrow: 'REPRODUCIBLE GOLDEN BUILD',
       title: '从零构建 Debian 13 母镜像',
-      description: '下载官方 Debian 13 ARM64 云镜像，校验 SHA-256 与 Anthropic GPG 指纹，在隔离 VZ 中自动安装 Openbox、TigerVNC、tint2、Chromium、中文字体、Claude Desktop 与 Claude CLI（约 4 分钟）。',
+      description: '下载官方 Debian 13 ARM64 云镜像，校验 SHA-256 与 Anthropic 主密钥指纹，在隔离 VZ 中安装桌面、Chromium、Claude Desktop 与 CLI（约 4 分钟），完成后原子发布新代际。',
       fields: [
         { name: 'disk_gib', label: '母镜像虚拟磁盘容量（GiB）', type: 'number', value: 16, min: 12, max: 64, hint: '默认 16 GiB（稀疏占用仅约 3–4 GiB）' },
-        { name: 'proxy_port', label: '本机回环代理端口（可选，用于加速下载）', type: 'number', value: '', min: 1024, max: 65535, required: false, placeholder: '留空直连，或填如 7897', hint: '仅在构建母镜像时使用；运行正式 VM 仍由独立 Mihomo + PacketPolicy 硬锁' },
+        { name: 'proxy_port', label: '本机回环代理端口（可选，用于加速下载）', type: 'number', value: '', min: 1024, max: 65535, required: false, placeholder: '留空直连，或填如 7897', hint: '仅在构建母镜像时使用；运行正式 VM 仍由独立 Mihomo + 硬锁控制' },
       ],
       submitLabel: '开始后台构建',
       onSubmit: async (v) => {
@@ -388,7 +535,7 @@
     openModal({
       eyebrow: 'DEBIAN 13 GOLDEN TEMPLATE',
       title: '导入 Debian 13 母镜像',
-      description: '通过 APFS 写时复制（cp -c）导入已构建好的 disk.raw 与 efi-vars.bin，不改动原文件。',
+      description: '通过 APFS 写时复制（cp -c）发布新代际母镜像，不改动原文件；失败保留上一代完好模板。',
       fields: [
         { name: 'disk_path', label: '母镜像 disk.raw 绝对路径', placeholder: '/Users/.../golden-vm/disk.raw' },
         { name: 'efi_path', label: 'EFI 变量 efi-vars.bin 绝对路径', placeholder: '/Users/.../golden-vm/efi-vars.bin' },
@@ -397,7 +544,7 @@
       onSubmit: async (v) => {
         if (!v.disk_path || !v.efi_path) throw new Error('请填写 disk.raw 和 efi-vars.bin 的绝对路径');
         await req('/api/debian/golden/prepare', 'POST', { mode: 'import', disk_path: v.disk_path, efi_path: v.efi_path });
-        showNotice('已通过 APFS 秒级写时复制导入 Debian 13 母镜像');
+        showNotice('已通过 APFS 秒级写时复制发布新代际 Debian 13 母镜像');
         await refresh();
       },
     });
@@ -407,7 +554,7 @@
     openModal({
       eyebrow: 'NATIVE APPLE VIRTUALIZATION',
       title: '新建 Debian 13 轻量虚拟机',
-      description: '从母镜像通过 APFS 秒级克隆（零 Tart），含独立 MAC、回环 VNC 端口与独立虚拟磁盘。',
+      description: '从当前母镜像代际通过 APFS 秒级克隆（零 Tart），含独立 MAC、回环 VNC 端口与独立虚拟磁盘。',
       fields: [
         { name: 'name', label: '虚拟机名称', placeholder: '例如 deb-work-1', hint: '支持字母、数字、中文、短横线或下划线' },
         { name: 'cpus', label: 'CPU（vCPU）', type: 'number', value: 4, min: 2, max: 16 },
@@ -418,30 +565,6 @@
         if (!v.name) throw new Error('请输入虚拟机名称');
         await req('/api/debian/vms/create', 'POST', { name: v.name, cpus: v.cpus, memory_gib: v.memory_gib });
         showNotice(`已秒级克隆新建 Debian VM「${v.name}」`);
-        await refresh();
-      },
-    });
-  }
-
-  function handleBindVPN(vm) {
-    openModal({
-      eyebrow: 'ISOLATED VPN POLICY',
-      title: `为「${vm.name}」绑定独立 VPN 节点`,
-      description: '提交本机 Clash YAML 绝对路径，由 vpn_store 校验并提取节点 IP:Port；启动时由 PacketPolicy 硬锁出口，绝不借用宿主机代理。',
-      fields: [
-        { name: 'path', label: '本机 Clash YAML 绝对路径', placeholder: '/Users/.../node.yaml', hint: '文件仅在本地解析校验，不会上传或暴露凭据' },
-      ],
-      submitLabel: '校验并绑定',
-      onSubmit: async (v) => {
-        if (!v.path) throw new Error('请填写 Clash YAML 绝对路径');
-        const validated = await req('/api/preinstall/vpn/validate', 'POST', {
-          submission: { input_mode: 'yaml_path', path: v.path },
-          allow_resolve: true,
-        });
-        await req(`/api/debian/vms/${encodeURIComponent(vm.name)}/vpn`, 'POST', {
-          vpn_configuration_id: validated.configuration_id,
-        });
-        showNotice(`已为「${vm.name}」绑定独立 VPN 节点并启用 PacketPolicy 硬锁`);
         await refresh();
       },
     });
@@ -521,14 +644,35 @@
     banner.append(head, prog, msg);
   }
 
+  function stateChip(vm) {
+    if (vm.state === 'running') return pill(vm.vnc_ready ? '运行中 · VNC 就绪' : '运行中 · 桌面启动中', 'ready');
+    if (vm.state === 'starting') return pill('启动中', 'warn');
+    if (vm.state === 'stopping') return pill('正在正常关机', 'warn');
+    if (vm.state === 'unknown') return pill('状态异常 · 已锁定', 'err');
+    return pill('已关机', 'warn');
+  }
+
+  function networkSummary(vm) {
+    const rt = vm.network?.runtime_mode;
+    if (rt === 'protected') return '本次运行：独立 VPN 硬锁';
+    if (rt === 'offline') return '本次运行：纯离线沙箱（无外网）';
+    return vm.vpn_configured ? '下次启动：独立 VPN 硬锁' : '下次启动：离线沙箱（未绑 VPN）';
+  }
+
   function render() {
     const section = document.getElementById('debian-section');
     const bar = document.getElementById('debian-engine-bar');
     const list = document.getElementById('debian-vm-list');
-    if (!section || !bar || !list || !lastData) return;
+    if (!section || !bar || !list) return;
 
     bar.replaceChildren();
     list.replaceChildren();
+
+    const stale = Boolean(pollError);
+    if (!lastData) {
+      if (stale) bar.append(pill(`连接异常：${pollError}`, 'err'));
+      return;
+    }
 
     const eng = lastData.engine || {};
     const build = lastData.golden_build || null;
@@ -538,8 +682,8 @@
     pills.append(
       pill('零 Tart 原生 VZ', 'ready'),
       pill(eng.helper_ready ? 'GoldDebianVM 已就绪' : 'GoldDebianVM 待编译', eng.helper_ready),
-      pill(eng.gvproxy_ready ? 'gvproxy 已就绪' : '缺少 gvproxy', eng.gvproxy_ready),
-      pill(eng.mihomo_ready ? `Mihomo ${eng.mihomo_version || ''}` : 'Mihomo 待下载校验', eng.mihomo_ready),
+      pill(eng.gvproxy_ready ? 'Red Hat gvproxy 已验签' : '缺少已验签 gvproxy', eng.gvproxy_ready),
+      pill(eng.mihomo_ready ? `Mihomo ${eng.mihomo_version || ''}` : 'Mihomo 待校验', eng.mihomo_ready),
       pill(
         eng.golden_ready
           ? `母镜像就绪（${eng.template?.allocated_mib ?? '—'} MiB）`
@@ -547,13 +691,14 @@
         eng.golden_ready,
       ),
     );
+    if (stale) pills.append(pill(`状态同步中断：${pollError}`, 'err'));
 
     const actions = el('div', 'debian-actions-bar');
     actions.append(
-      btn('准备引擎与 Mihomo', 'button button-secondary', handlePrepareTools, busy || building),
-      btn('从零构建母镜像', 'button button-secondary', handleBuildGolden, busy || building || !eng.gvproxy_ready),
-      btn('导入母镜像', 'button button-secondary', handleImportGolden, busy || building),
-      btn('新建 Debian VM', 'button button-primary', handleCreateVM, busy || !eng.golden_ready),
+      btn('准备引擎与 Mihomo', 'button button-secondary', handlePrepareTools, busy || building || stale),
+      btn('从零构建母镜像', 'button button-secondary', handleBuildGolden, busy || building || stale || !eng.gvproxy_ready),
+      btn('导入母镜像', 'button button-secondary', handleImportGolden, busy || building || stale),
+      btn('新建 Debian VM', 'button button-primary', handleCreateVM, busy || stale || !eng.golden_ready),
     );
     bar.append(pills, actions);
 
@@ -563,29 +708,27 @@
     if (!vms.length) {
       list.append(el('div', 'debian-empty', eng.golden_ready
         ? '尚未创建 Debian 13 轻量虚拟机。点击「新建 Debian VM」即可通过 APFS 秒级克隆启动（实占 ~3–4 GiB 磁盘、约 700 MiB 内存）。'
-        : '请先点击「从零构建母镜像」或「导入母镜像」准备 Debian 13 + Claude Desktop 母镜像。'));
+        : '请先点击「准备引擎与 Mihomo」，再选择「从零构建母镜像」或「导入母镜像」。'));
       return;
     }
 
     for (const vm of vms) {
       const card = el('article', 'debian-card');
       const head = el('div', 'debian-card-head');
-      head.append(
-        el('h3', 'debian-card-title', vm.name),
-        pill(vm.state === 'running' ? (vm.vnc_ready ? '运行中 · VNC 就绪' : '启动中') : '已关机', vm.state === 'running'),
-      );
+      head.append(el('h3', 'debian-card-title', vm.name), stateChip(vm));
 
       const counters = vm.network?.packet_counters || {};
       const dropped = (counters['out.dropped'] || 0) + (counters['in.dropped'] || 0);
       const allowed = (counters['out.allowed'] || 0) + (counters['in.allowed'] || 0);
+      const isActive = vm.state === 'running' || vm.state === 'starting' || vm.state === 'stopping';
       const meta = el('div', 'debian-meta');
       meta.append(
         el('span', '', `${vm.cpu} vCPU · ${vm.memory_gib} GiB RAM`),
         el('span', '', `磁盘实占 ${vm.allocated_mib} MiB / ${vm.disk_gib} GiB`),
         el('span', '', `VNC 127.0.0.1:${vm.vnc_port}`),
-        el('span', '', vm.vpn_configured ? '独立 VPN + PacketPolicy 硬锁' : '离线沙箱（未绑定 VPN）'),
+        el('span', '', networkSummary(vm)),
       );
-      if (vm.state === 'running') {
+      if (isActive) {
         meta.append(el('span', '', `防火墙：放行 ${allowed} / 拦截 ${dropped}`));
       }
 
@@ -593,37 +736,48 @@
       const sharesPreview = el('div', 'debian-shares-preview');
       if (shares.length) {
         for (const s of shares) {
-          const modeLabel = s.read_only ? '只读' : '读写';
-          const stateSuffix = s.enabled === false ? '·停用' : '';
-          sharesPreview.append(
-            el('span', `debian-share-chip${s.read_only ? '' : ' rw'}`, `📁 ${s.name} (${modeLabel}${stateSuffix})`),
-          );
+          if (s.invalid) {
+            sharesPreview.append(el('span', 'debian-share-chip invalid', `⚠ ${s.name} (路径失效)`));
+          } else {
+            const modeLabel = s.read_only ? '只读' : '读写';
+            const stateSuffix = s.enabled === false ? '·停用' : '';
+            sharesPreview.append(
+              el('span', `debian-share-chip${s.read_only ? '' : ' rw'}`, `📁 ${s.name} (${modeLabel}${stateSuffix})`),
+            );
+          }
         }
       }
 
       const row = el('div', 'debian-card-actions');
-      if (vm.state !== 'running') {
+      const disabledCommon = busy || stale;
+      if (vm.state === 'stopped') {
         row.append(
           btn(
             vm.vpn_configured ? '受保护启动' : '离线沙箱启动',
             'button button-primary',
             () => handleAction(vm, 'start', { network_mode: vm.vpn_configured ? 'protected' : 'offline' }),
-            busy,
+            disabledCommon,
           ),
-          btn('绑定独立 VPN', 'button button-secondary', () => handleBindVPN(vm), busy),
-          btn('共享目录', 'button button-secondary', () => openSharesModal(vm), busy),
-          btn('删除', 'button button-secondary', () => handleDelete(vm), busy),
+          btn('绑定独立 VPN', 'button button-secondary', () => openBindVPNModal(vm), disabledCommon),
+          btn('共享目录', 'button button-secondary', () => openSharesModal(vm), disabledCommon),
+          btn('删除', 'button button-secondary', () => handleDelete(vm), disabledCommon),
+        );
+      } else if (vm.state === 'unknown') {
+        row.append(
+          btn('共享目录', 'button button-secondary', () => openSharesModal(vm), disabledCommon),
         );
       } else {
         row.append(
-          btn('打开桌面 (VNC)', 'button button-primary', () => handleAction(vm, 'open-vnc'), busy),
-          btn('共享目录', 'button button-secondary', () => openSharesModal(vm), busy),
-          btn('正常关机', 'button button-secondary', () => handleAction(vm, 'shutdown'), busy),
-          btn('强制停止', 'button button-secondary', () => handleForceStop(vm), busy),
+          btn('打开桌面 (VNC)', 'button button-primary', () => handleAction(vm, 'open-vnc'), disabledCommon || vm.state !== 'running'),
+          btn('复制 VNC 密码', 'button button-secondary', () => handleAction(vm, 'copy-vnc-password'), disabledCommon || vm.state !== 'running'),
+          btn('共享目录', 'button button-secondary', () => openSharesModal(vm), disabledCommon),
+          btn('正常关机', 'button button-secondary', () => handleAction(vm, 'shutdown'), disabledCommon || vm.state === 'starting'),
+          btn('强制停止', 'button button-secondary', () => handleForceStop(vm), disabledCommon),
         );
       }
 
       card.append(head, meta);
+      if (vm.last_error) card.append(el('p', 'debian-card-error', vm.last_error));
       if (shares.length) card.append(sharesPreview);
       card.append(row);
       list.append(card);

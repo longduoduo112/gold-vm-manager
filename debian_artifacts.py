@@ -1,23 +1,29 @@
-"""Pinned artifact verification, Swift helper build, and golden template management
-for the native Debian 13 ARM64 Virtualization.framework engine.
+"""Pinned artifact verification, Swift helper build, verified gvproxy staging,
+and generational atomic golden template management for the native Debian 13 ARM64 VZ engine.
 
-No import side effects; Python 3.9+ stdlib only.
+No import side effects; Python 3.9+ stdlib + repo host_tools/host_artifacts only.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import gzip
 import hashlib
-import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
 import tempfile
+import urllib.parse
 import urllib.request
+import uuid
 
+import host_artifacts
+import host_tools
 import managed_registry as registry
+import quarantine_policy
 
 
 class DebianArtifactError(ValueError):
@@ -36,6 +42,7 @@ class PinnedArtifact:
     size_bytes: int
     sha256: str
     filename: str
+    allowed_hosts: tuple[str, ...]
 
 
 DEBIAN_13_IMAGE = PinnedArtifact(
@@ -45,6 +52,7 @@ DEBIAN_13_IMAGE = PinnedArtifact(
     size_bytes=219750512,
     sha256='456dce80d4fa7e45479f5a5ea6a9abeeded45bdfb12fefdeb1bc1aa8c9b76926',
     filename='debian-13-genericcloud-arm64.tar.xz',
+    allowed_hosts=('cloud.debian.org', 'cdimage.debian.org', 'deb.debian.org'),
 )
 
 MIHOMO_LINUX_ARM64 = PinnedArtifact(
@@ -54,12 +62,47 @@ MIHOMO_LINUX_ARM64 = PinnedArtifact(
     size_bytes=20684679,
     sha256='daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f',
     filename='mihomo-linux-arm64-v1.19.34.gz',
+    allowed_hosts=('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'),
 )
 
 ANTHROPIC_APT_GPG_FPR = '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE'
 HELPER_NAME = 'GoldDebianVM'
 HELPER_SOURCE = 'GoldDebianVM.swift'
 HELPER_ENTITLEMENTS = 'CleanVMInstaller.entitlements.plist'
+GEN_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+
+
+class _PinnedHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed HTTPS redirect handler restricted to explicit allowlisted hosts."""
+
+    def __init__(self, allowed_hosts: tuple[str, ...]) -> None:
+        super().__init__()
+        self._allowed = frozenset(h.lower() for h in allowed_hosts)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        parsed = urllib.parse.urlsplit(target)
+        host = (parsed.hostname or '').lower()
+        if parsed.scheme != 'https' or host not in self._allowed:
+            raise DebianArtifactError('disallowed_redirect', '下载重定向到未授权地址，已拒绝')
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def pinned_urlopen(artifact: PinnedArtifact, *, timeout: int = 180, proxy_port: int | None = None):
+    parsed = urllib.parse.urlsplit(artifact.url)
+    if parsed.scheme != 'https' or (parsed.hostname or '').lower() not in {h.lower() for h in artifact.allowed_hosts}:
+        raise DebianArtifactError('disallowed_url', '下载地址不在受信任白名单内')
+    proxies = {}
+    if proxy_port is not None:
+        if type(proxy_port) is not int or not 1024 <= proxy_port <= 65535:
+            raise DebianArtifactError('invalid_proxy_port', '本机回环代理端口无效')
+        proxies = {'https': f'http://127.0.0.1:{proxy_port}', 'http': f'http://127.0.0.1:{proxy_port}'}
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler(proxies),
+        _PinnedHTTPSRedirectHandler(artifact.allowed_hosts),
+    )
+    req = urllib.request.Request(artifact.url, headers={'User-Agent': 'GoldVMManager/1.6'})
+    return opener.open(req, timeout=timeout)
 
 
 def sha256_file(path: Path) -> str:
@@ -68,6 +111,46 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             h.update(chunk)
     return h.hexdigest()
+
+
+def copy_staged_verified(staged_src: Path, dst_dir: Path, expected: PinnedArtifact) -> Path:
+    """Copy a local staged archive into a private temp file FIRST, then verify exact bytes."""
+    src = registry.safe_path(Path(staged_src), must_exist=True)
+    info = src.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise DebianArtifactError('unsafe_staged_file', '本地制品文件类型不安全')
+    registry.private_dir(dst_dir)
+    fd, tmp_name = tempfile.mkstemp(prefix='.staged-', dir=str(dst_dir))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        h = hashlib.sha256()
+        total = 0
+        with src.open('rb') as fin, tmp.open('wb') as fout:
+            while True:
+                chunk = fin.read(512 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > expected.size_bytes + 1024:
+                    raise DebianArtifactError(f'{expected.key}_size_exceeded', '本地制品体积超出预期')
+                h.update(chunk)
+                fout.write(chunk)
+            fout.flush()
+            os.fsync(fout.fileno())
+        if total != expected.size_bytes or h.hexdigest() != expected.sha256:
+            raise DebianArtifactError(f'{expected.key}_digest_mismatch', '本地制品校验和不匹配，已拒绝使用')
+        os.chmod(tmp, 0o600)
+        final_path = dst_dir / expected.filename
+        os.replace(str(tmp), str(final_path))
+        registry.sync_directory(dst_dir)
+        return final_path
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def _verify_regular_owned(path: Path, *, executable: bool = False) -> os.stat_result:
@@ -80,16 +163,31 @@ def _verify_regular_owned(path: Path, *, executable: bool = False) -> os.stat_re
     return info
 
 
+def debian_root(state_dir: Path) -> Path:
+    return Path(state_dir) / 'debian'
+
+
+def golden_dir(state_dir: Path) -> Path:
+    return debian_root(state_dir) / 'golden'
+
+
+def cache_dir(state_dir: Path) -> Path:
+    return debian_root(state_dir) / 'cache'
+
+
+def tmp_root(state_dir: Path) -> Path:
+    root = debian_root(state_dir) / 'tmp'
+    registry.private_dir(debian_root(state_dir))
+    registry.private_dir(root)
+    return root.resolve(strict=True)
+
+
 def helper_receipt_path(build_dir: Path) -> Path:
     return build_dir / (HELPER_NAME + '.receipt.json')
 
 
 def ensure_helper_binary(source_dir: Path, build_dir: Path) -> Path:
-    """Compile and ad-hoc sign GoldDebianVM.swift with Virtualization entitlement.
-
-    Reuses a cached binary only when both source SHA-256 and binary SHA-256 match
-    the private receipt and the virtualization entitlement verifies.
-    """
+    """Compile and ad-hoc sign GoldDebianVM.swift with Virtualization entitlement."""
     source_dir = registry.safe_path(Path(source_dir), must_exist=True)
     build_dir = Path(build_dir)
     registry.private_dir(build_dir.parent)
@@ -151,59 +249,109 @@ def ensure_helper_binary(source_dir: Path, build_dir: Path) -> Path:
                 pass
 
 
-def _has_quarantine(path: Path) -> bool:
+def _gvproxy_matches_pin(path: Path, *, full_verify: bool = False) -> bool:
+    """Verify candidate matches pinned host_tools.GVPROXY_SHA256 & Red Hat notarization."""
     try:
-        res = subprocess.run(
-            ['/usr/bin/xattr', '-p', 'com.apple.quarantine', str(path)],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False,
-        )
-        return res.returncode == 0
-    except OSError:
+        info = _verify_regular_owned(path, executable=False)
+        if info.st_size != host_tools.GVPROXY_SIZE:
+            return False
+        if full_verify:
+            host_tools.verify_gvproxy(path)
+            return True
+        return sha256_file(path) == host_tools.GVPROXY_SHA256
+    except (ValueError, OSError, DebianArtifactError, host_tools.HostToolError):
         return False
 
 
-def locate_gvproxy(state_dir: Path) -> Path | None:
-    """Locate an owned, non-symlinked, executable gvproxy-darwin binary under state_dir.
+def locate_gvproxy(state_dir: Path, *, full_verify: bool = False, require_executable: bool = True) -> Path | None:
+    """Locate a pinned, Red Hat signed gvproxy binary under state_dir.
 
-    Prefers binaries under state_dir/tools/ or existing authorized state_dir/environments/*/
-    without removing quarantine attributes or invoking downloads.
+    Never executes arbitrary files by filename: every candidate MUST match
+    host_tools.GVPROXY_SIZE and host_tools.GVPROXY_SHA256 (and full codesign +
+    spctl notarization when full_verify=True). Recognizes both Debian's staged
+    copy, host_tools' canonical `tools/gvproxy-tool-*/gvproxy`, and existing
+    verified `environments/*/gvproxy-darwin`.
     """
     state_dir = Path(state_dir)
     if not state_dir.is_dir():
         return None
+
     candidates: list[Path] = []
+    staged = debian_root(state_dir) / 'bin' / 'gvproxy'
+    if staged.is_file() and not staged.is_symlink():
+        candidates.append(staged)
+
     tools_dir = state_dir / 'tools'
     if tools_dir.is_dir() and not tools_dir.is_symlink():
-        for entry in sorted(tools_dir.glob('**/gvproxy-darwin')):
+        for entry in sorted(tools_dir.glob('gvproxy-tool-*/gvproxy')):
             candidates.append(entry)
+
     envs_dir = state_dir / 'environments'
     if envs_dir.is_dir() and not envs_dir.is_symlink():
         for entry in sorted(envs_dir.glob('*/gvproxy-darwin')):
             candidates.append(entry)
 
-    fallback: Path | None = None
     for candidate in candidates:
-        try:
-            _verify_regular_owned(candidate, executable=True)
-        except (ValueError, OSError, DebianArtifactError):
+        if require_executable and not (candidate.lstat().st_mode & stat.S_IXUSR):
             continue
-        if not _has_quarantine(candidate):
+        if _gvproxy_matches_pin(candidate, full_verify=full_verify):
             return candidate
-        if fallback is None:
-            fallback = candidate
-    return fallback
+    return None
 
 
-def debian_root(state_dir: Path) -> Path:
-    return Path(state_dir) / 'debian'
+def ensure_debian_gvproxy(state_dir: Path, *, allow_download: bool = False) -> Path:
+    """Ensure a Red Hat verified, owner-executable gvproxy copy exists in debian/bin/gvproxy."""
+    state_dir = Path(state_dir)
+    bin_dir = debian_root(state_dir) / 'bin'
+    registry.private_dir(debian_root(state_dir))
+    registry.private_dir(bin_dir)
+    target = bin_dir / 'gvproxy'
 
+    if target.is_file() and not target.is_symlink() and _gvproxy_matches_pin(target, full_verify=True):
+        if not (target.lstat().st_mode & stat.S_IXUSR):
+            os.chmod(target, 0o700)
+        return target
 
-def golden_dir(state_dir: Path) -> Path:
-    return debian_root(state_dir) / 'golden'
+    source = locate_gvproxy(state_dir, full_verify=True, require_executable=False)
+    if source is None:
+        if not allow_download:
+            raise DebianArtifactError('gvproxy_missing', '缺少经过 Red Hat 签名与公证核验的 gvproxy 后端')
+        try:
+            package = host_artifacts.acquire('podman-installer', state_dir / 'host-materials')
+            receipt = host_tools.ensure_gvproxy(state_dir / 'tools', artifact_receipt=package)
+            source = Path(receipt.executable_path)
+        except (host_artifacts.ArtifactError, host_tools.HostToolError) as exc:
+            raise DebianArtifactError('gvproxy_acquire_failed', f'无法获取或验签官方 gvproxy（{exc.code}）') from None
 
-
-def cache_dir(state_dir: Path) -> Path:
-    return debian_root(state_dir) / 'cache'
+    # Copy verified bytes into private debian/bin/gvproxy (preserving quarantine if present).
+    fd, tmp_name = tempfile.mkstemp(prefix='.gvproxy-', dir=str(bin_dir))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        shutil.copyfile(source, tmp)
+        try:
+            quarantine_policy.propagate(source, tmp)
+        except Exception:
+            pass
+        os.chmod(tmp, 0o700)
+        host_tools.verify_gvproxy(tmp)
+        os.replace(str(tmp), str(target))
+        registry.sync_directory(bin_dir)
+        registry.write_private(bin_dir / 'gvproxy.receipt.json', {
+            'version': 1,
+            'sha256': host_tools.GVPROXY_SHA256,
+            'team_id': host_tools.GVPROXY_TEAM,
+            'notarized': True,
+        })
+        return target
+    except host_tools.HostToolError as exc:
+        raise DebianArtifactError('gvproxy_verify_failed', f'gvproxy 签名或公证核验未通过（{exc.code}）') from None
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def ensure_mihomo_linux(
@@ -211,12 +359,9 @@ def ensure_mihomo_linux(
     *,
     allow_download: bool = False,
     staged_gz: Path | None = None,
+    proxy_port: int | None = None,
 ) -> Path:
-    """Verify and unpack the pinned official Mihomo Linux ARM64 binary.
-
-    When staged_gz is provided, verifies its exact byte size and SHA-256 without
-    performing network I/O. Network download happens only when allow_download=True.
-    """
+    """Verify and unpack the pinned official Mihomo Linux ARM64 binary."""
     cdir = cache_dir(state_dir)
     registry.private_dir(debian_root(state_dir))
     registry.private_dir(cdir)
@@ -237,11 +382,10 @@ def ensure_mihomo_linux(
 
     archive = cdir / MIHOMO_LINUX_ARM64.filename
     if staged_gz is not None:
-        src = registry.safe_path(Path(staged_gz), must_exist=True)
-        if src.stat().st_size != MIHOMO_LINUX_ARM64.size_bytes or sha256_file(src) != MIHOMO_LINUX_ARM64.sha256:
-            raise DebianArtifactError('mihomo_digest_mismatch', '本地 Mihomo 压缩包校验和不匹配')
-        shutil.copyfile(src, archive)
-        os.chmod(archive, 0o600)
+        try:
+            archive = copy_staged_verified(staged_gz, cdir, MIHOMO_LINUX_ARM64)
+        except DebianArtifactError as exc:
+            raise DebianArtifactError('mihomo_digest_mismatch', str(exc)) from None
     elif not (archive.is_file() and not archive.is_symlink()
               and archive.stat().st_size == MIHOMO_LINUX_ARM64.size_bytes
               and sha256_file(archive) == MIHOMO_LINUX_ARM64.sha256):
@@ -251,8 +395,7 @@ def ensure_mihomo_linux(
         os.close(fd)
         tmp_gz = Path(tmp_name)
         try:
-            req = urllib.request.Request(MIHOMO_LINUX_ARM64.url, headers={'User-Agent': 'GoldVMManager/1.6'})
-            with urllib.request.urlopen(req, timeout=120) as resp, tmp_gz.open('wb') as out:
+            with pinned_urlopen(MIHOMO_LINUX_ARM64, timeout=120, proxy_port=proxy_port) as resp, tmp_gz.open('wb') as out:
                 h = hashlib.sha256()
                 total = 0
                 while True:
@@ -316,6 +459,45 @@ def apfs_clone_file(src: Path, dst: Path) -> None:
     os.chmod(dst, 0o600)
 
 
+def resolve_active_golden(state_dir: Path) -> tuple[Path, Path, dict] | None:
+    """Return (disk_path, efi_path, meta) from a single immutable published generation."""
+    gdir = golden_dir(state_dir)
+    current_file = gdir / 'current.json'
+    if current_file.is_file() and not current_file.is_symlink():
+        try:
+            cur = registry.read_private(current_file)
+            if isinstance(cur, dict) and cur.get('version') == 1 and GEN_ID_RE.fullmatch(str(cur.get('generation', ''))):
+                gen_dir = gdir / 'releases' / cur['generation']
+                disk = gen_dir / 'disk.raw'
+                efi = gen_dir / 'efi-vars.bin'
+                meta = registry.read_private(gen_dir / 'template.json')
+                if disk.is_file() and efi.is_file() and isinstance(meta, dict):
+                    return disk, efi, meta
+        except (ValueError, OSError):
+            return None
+
+    # Backwards-compat read for pre-generational golden/disk.raw layout.
+    disk = gdir / 'disk.raw'
+    efi = gdir / 'efi-vars.bin'
+    if disk.is_file() and not disk.is_symlink() and efi.is_file() and not efi.is_symlink():
+        try:
+            meta = registry.read_private(gdir / 'template.json')
+        except (ValueError, OSError):
+            meta = None
+        if not isinstance(meta, dict):
+            st = disk.stat()
+            meta = {
+                'version': 1,
+                'os': 'debian-13-arm64',
+                'label': 'Debian 13 ARM64',
+                'logical_gib': round(st.st_size / (1024 ** 3), 1),
+                'allocated_mib': round((st.st_blocks * 512) / (1024 * 1024), 1),
+                'features': {},
+            }
+        return disk, efi, meta
+    return None
+
+
 def import_golden_template(
     state_dir: Path,
     source_disk: Path,
@@ -324,7 +506,9 @@ def import_golden_template(
     label: str = 'Debian 13 ARM64 + Claude Desktop + Chromium',
     features: dict | None = None,
 ) -> dict:
-    """Import an already-built golden disk.raw + efi-vars.bin via instant APFS CoW."""
+    """Publish a golden template into a fresh immutable generation directory and atomically
+    flip golden/current.json under state_lock. Previous generation stays intact on failure.
+    """
     src_disk = registry.safe_path(Path(source_disk), must_exist=True)
     src_efi = registry.safe_path(Path(source_efi), must_exist=True)
     if not src_disk.is_file() or src_disk.stat().st_size < 512 * 1024 * 1024:
@@ -333,33 +517,34 @@ def import_golden_template(
         raise DebianArtifactError('invalid_golden_efi', '母镜像 EFI 变量文件无效')
 
     gdir = golden_dir(state_dir)
+    releases_dir = gdir / 'releases'
     registry.private_dir(debian_root(state_dir))
     registry.private_dir(gdir)
-    dst_disk = gdir / 'disk.raw'
-    dst_efi = gdir / 'efi-vars.bin'
+    registry.private_dir(releases_dir)
 
-    tmp_disk = gdir / '.disk.raw.pending'
-    tmp_efi = gdir / '.efi-vars.bin.pending'
-    for stale in (tmp_disk, tmp_efi):
-        if stale.exists():
-            stale.unlink()
+    gen_id = uuid.uuid4().hex
+    gen_dir = releases_dir / gen_id
+    registry.private_dir(gen_dir)
     try:
-        apfs_clone_file(src_disk, tmp_disk)
-        shutil.copyfile(src_efi, tmp_efi)
-        os.chmod(tmp_efi, 0o600)
-        os.replace(str(tmp_disk), str(dst_disk))
-        os.replace(str(tmp_efi), str(dst_efi))
-        registry.sync_directory(gdir)
+        dst_disk = gen_dir / 'disk.raw'
+        dst_efi = gen_dir / 'efi-vars.bin'
+        apfs_clone_file(src_disk, dst_disk)
+        shutil.copyfile(src_efi, dst_efi)
+        os.chmod(dst_efi, 0o600)
+        registry.sync_directory(gen_dir)
+
         disk_stat = dst_disk.stat()
         allocated_mib = round((disk_stat.st_blocks * 512) / (1024 * 1024), 1)
         logical_gib = round(disk_stat.st_size / (1024 ** 3), 1)
         meta = {
             'version': 1,
+            'generation': gen_id,
             'os': 'debian-13-arm64',
             'label': str(label)[:120],
             'logical_gib': logical_gib,
             'allocated_mib': allocated_mib,
             'efi_sha256': sha256_file(dst_efi),
+            'published_at': datetime.now(timezone.utc).isoformat(),
             'features': dict(features or {
                 'claude_desktop': True,
                 'claude_cli': True,
@@ -369,38 +554,25 @@ def import_golden_template(
                 'cjk_fonts': True,
             }),
         }
-        registry.write_private(gdir / 'template.json', meta)
+        registry.write_private(gen_dir / 'template.json', meta)
+
+        # Atomically switch active pointer under state_lock so concurrent clones see one generation.
+        with registry.state_lock(state_dir):
+            registry.write_private(gdir / 'current.json', {
+                'version': 1,
+                'generation': gen_id,
+                'published_at': meta['published_at'],
+            })
         return meta
-    finally:
-        for stale in (tmp_disk, tmp_efi):
-            if stale.exists():
-                try:
-                    stale.unlink()
-                except OSError:
-                    pass
+    except Exception:
+        shutil.rmtree(gen_dir, ignore_errors=True)
+        raise
 
 
 def golden_status(state_dir: Path, *, source_dir: Path | None = None) -> dict:
     """Return read-only readiness summary for the Debian native VZ engine."""
-    gdir = golden_dir(state_dir)
-    disk = gdir / 'disk.raw'
-    efi = gdir / 'efi-vars.bin'
-    template_meta = None
-    if disk.is_file() and efi.is_file():
-        try:
-            template_meta = registry.read_private(gdir / 'template.json')
-        except (ValueError, OSError):
-            template_meta = None
-        if template_meta is None:
-            st = disk.stat()
-            template_meta = {
-                'version': 1,
-                'os': 'debian-13-arm64',
-                'label': 'Debian 13 ARM64',
-                'logical_gib': round(st.st_size / (1024 ** 3), 1),
-                'allocated_mib': round((st.st_blocks * 512) / (1024 * 1024), 1),
-                'features': {},
-            }
+    active = resolve_active_golden(state_dir)
+    template_meta = active[2] if active is not None else None
 
     mihomo_path = cache_dir(state_dir) / 'mihomo-linux-arm64'
     mihomo_ready = False
@@ -413,7 +585,7 @@ def golden_status(state_dir: Path, *, source_dir: Path | None = None) -> dict:
 
     helper_bin = debian_root(state_dir) / 'bin' / HELPER_NAME
     helper_ready = helper_bin.is_file() and not helper_bin.is_symlink() and os.access(helper_bin, os.X_OK)
-    gvproxy = locate_gvproxy(state_dir)
+    gvproxy = locate_gvproxy(state_dir, full_verify=False, require_executable=False)
 
     return {
         'golden_ready': bool(template_meta is not None),

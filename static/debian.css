@@ -150,6 +150,20 @@
   color: #9a3412;
 }
 
+.debian-share-chip.invalid {
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.debian-card-error {
+  margin: 0;
+  font-size: 12px;
+  color: #991b1b;
+  background: #fef2f2;
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
 .debian-card-actions {
   display: flex;
   flex-wrap: wrap;

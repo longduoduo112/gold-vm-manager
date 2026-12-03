@@ -2,11 +2,11 @@
 """Reproducible builder for the Gold Debian 13 ARM64 + Claude Desktop golden template.
 
 Downloads (or verifies a locally staged) official Debian 13 genericcloud ARM64 image,
-installs Openbox + TigerVNC + Chromium + tint2 + lxterminal + Noto CJK + official
-Anthropic signed APT claude-desktop + Claude Code CLI inside an isolated VZ boot,
-and publishes the resulting template to STATE_DIR/debian/golden/ via APFS CoW.
+installs Openbox + TigerVNC + tigervnc-tools + Chromium + tint2 + lxterminal + Noto CJK
++ official Anthropic signed APT claude-desktop + Claude Code CLI inside an isolated VZ boot,
+verifies clean guest poweroff (exit code 0) + post-sync BUILD_OK, and atomically publishes
+the new immutable generation to STATE_DIR/debian/golden/.
 
-Supports optional --status-file for live JSON progress updates polled by manager.py.
 No import side effects; never touches ~/.tart/vms or host credentials.
 """
 from __future__ import annotations
@@ -25,7 +25,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import urllib.request
 
 import debian_artifacts as artifacts
 import managed_registry as registry
@@ -66,19 +65,18 @@ def ensure_debian_base_tar(
     state_dir: Path,
     *,
     staged_tar: Path | None = None,
+    proxy_port: int | None = None,
     progress_cb=None,
 ) -> Path:
     cdir = artifacts.cache_dir(state_dir)
+    registry.private_dir(artifacts.debian_root(state_dir))
     registry.private_dir(cdir)
     target = cdir / artifacts.DEBIAN_13_IMAGE.filename
     if staged_tar is not None:
-        src = registry.safe_path(Path(staged_tar), must_exist=True)
-        if src.stat().st_size != artifacts.DEBIAN_13_IMAGE.size_bytes or artifacts.sha256_file(src) != artifacts.DEBIAN_13_IMAGE.sha256:
-            raise artifacts.DebianArtifactError('debian_digest_mismatch', '本地 Debian 13 镜像校验和不匹配')
-        if src.resolve() != target.resolve():
-            shutil.copyfile(src, target)
-            os.chmod(target, 0o600)
-        return target
+        try:
+            return artifacts.copy_staged_verified(staged_tar, cdir, artifacts.DEBIAN_13_IMAGE)
+        except artifacts.DebianArtifactError as exc:
+            raise artifacts.DebianArtifactError('debian_digest_mismatch', str(exc)) from None
 
     if target.is_file() and not target.is_symlink():
         if target.stat().st_size == artifacts.DEBIAN_13_IMAGE.size_bytes and artifacts.sha256_file(target) == artifacts.DEBIAN_13_IMAGE.sha256:
@@ -90,8 +88,7 @@ def ensure_debian_base_tar(
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        req = urllib.request.Request(artifacts.DEBIAN_13_IMAGE.url, headers={'User-Agent': 'GoldVMManager/1.6'})
-        with urllib.request.urlopen(req, timeout=300) as resp, tmp_path.open('wb') as out:
+        with artifacts.pinned_urlopen(artifacts.DEBIAN_13_IMAGE, timeout=300, proxy_port=proxy_port) as resp, tmp_path.open('wb') as out:
             h = hashlib.sha256()
             total = 0
             last_report = 0.0
@@ -125,8 +122,8 @@ def ensure_debian_base_tar(
                 pass
 
 
-def _make_builder_seed(seed_iso: Path, *, proxy_port: int | None) -> None:
-    tmp = Path(tempfile.mkdtemp(prefix='gvm-deb-build-seed-', dir='/tmp'))
+def _make_builder_seed(seed_iso: Path, *, work_root: Path, proxy_port: int | None) -> None:
+    tmp = Path(tempfile.mkdtemp(prefix='seed-', dir=str(work_root)))
     os.chmod(tmp, 0o700)
     proxy_lines = ''
     if proxy_port:
@@ -152,16 +149,17 @@ echo "STEP=gui_deps" > /mnt/gvm-out/step.txt
 apt-get update -y
 apt-get install -y --no-install-recommends \\
   ca-certificates curl gnupg dbus-x11 xauth x11-xserver-utils \\
-  openbox tint2 lxterminal tigervnc-standalone-server \\
+  openbox tint2 lxterminal tigervnc-standalone-server tigervnc-tools \\
   chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\
   libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libasound2t64 libgtk-3-0
 
 echo "STEP=claude_desktop" > /mnt/gvm-out/step.txt
 mkdir -p /etc/apt/keyrings
 curl -fsSL https://downloads.claude.ai/claude-desktop/apt/gpg.key -o /tmp/anthropic.asc
-FPR="$(gpg --show-keys --with-colons /tmp/anthropic.asc | awk -F: '/^fpr:/ {{print $10; exit}}')"
-if [ "$FPR" != "{artifacts.ANTHROPIC_APT_GPG_FPR}" ]; then
-  echo "ERROR: Anthropic GPG fingerprint mismatch: $FPR"
+# Enforce exact single primary key fingerprint matching pinned Anthropic signing key
+PRIMARY_FPRS="$(gpg --show-keys --with-colons /tmp/anthropic.asc | awk -F: '/^pub:/ {{want=1; next}} want && /^fpr:/ {{print $10; want=0}}')"
+if [ "$PRIMARY_FPRS" != "{artifacts.ANTHROPIC_APT_GPG_FPR}" ]; then
+  echo "ERROR: Anthropic primary GPG fingerprint mismatch: $PRIMARY_FPRS"
   poweroff
   exit 1
 fi
@@ -183,7 +181,9 @@ apt-get install -y claude-desktop
 
 echo "STEP=claude_cli" > /mnt/gvm-out/step.txt
 id -u golduser >/dev/null 2>&1 || useradd -m -s /bin/bash golduser
-su - golduser -c 'curl -fsSL https://claude.ai/install.sh | bash' || true
+su - golduser -c 'curl -fsSL https://claude.ai/install.sh | bash'
+su - golduser -c 'export PATH="$HOME/.local/bin:$PATH"; command -v claude >/dev/null'
+command -v vncpasswd >/dev/null
 
 cat <<'DESK' > /usr/share/applications/gold-browser.desktop
 [Desktop Entry]
@@ -198,7 +198,8 @@ update-desktop-database /usr/share/applications 2>/dev/null || true
 
 apt-get clean
 rm -rf /var/lib/apt/lists/*
-touch /mnt/gvm-out/BUILD_OK
+sync
+echo "OK" > /mnt/gvm-out/BUILD_OK
 sync
 poweroff
 """
@@ -249,15 +250,15 @@ def build_golden_template(
 
     try:
         report('downloading_debian', 5, '正在获取并校验官方 Debian 13 ARM64 镜像')
-        tar_path = ensure_debian_base_tar(state_dir, staged_tar=staged_tar, progress_cb=report)
+        tar_path = ensure_debian_base_tar(state_dir, staged_tar=staged_tar, proxy_port=proxy_port, progress_cb=report)
 
-        report('compiling_engine', 30, '正在编译并签名原生虚拟化引擎 GoldDebianVM')
+        report('compiling_engine', 30, '正在编译并签名原生虚拟化引擎 GoldDebianVM 与校验 gvproxy')
         helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
-        gvproxy_bin = artifacts.locate_gvproxy(state_dir)
-        if gvproxy_bin is None:
-            raise artifacts.DebianArtifactError('gvproxy_missing', '缺少已授权的 gvproxy-darwin 网络后端')
+        gvproxy_bin = artifacts.ensure_debian_gvproxy(state_dir, allow_download=False)
 
-        work = Path(tempfile.mkdtemp(prefix='gold-deb-builder-', dir='/tmp'))
+        # Canonical private 0700 workdir under STATE_DIR/debian/tmp (never symlinked /tmp!).
+        work_base = artifacts.tmp_root(state_dir)
+        work = Path(tempfile.mkdtemp(prefix='gold-deb-builder-', dir=str(work_base))).resolve(strict=True)
         os.chmod(work, 0o700)
         try:
             report('extracting_disk', 38, f'正在解压基础磁盘并调整容量至 {disk_gib} GiB')
@@ -275,7 +276,7 @@ def build_golden_template(
             os.chmod(disk, 0o600)
 
             seed_iso = work / 'seed.iso'
-            _make_builder_seed(seed_iso, proxy_port=proxy_port)
+            _make_builder_seed(seed_iso, work_root=work, proxy_port=proxy_port)
 
             gv_sock, api_sock, client_sock = work / 'gv.sock', work / 'api.sock', work / 'filter.sock'
             gv_cfg = work / 'gv.yaml'
@@ -349,9 +350,16 @@ def build_golden_template(
                             target.send(data)
                         except BlockingIOError:
                             pass
-                if not (gvm_out / 'BUILD_OK').exists():
-                    raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建未完成，请检查网络连接或代理端口')
-                report('importing_golden', 95, '正在通过 APFS 写入私有母镜像目录')
+
+                # Require BOTH clean guest poweroff (returncode == 0) AND post-sync BUILD_OK!
+                if child.poll() is None:
+                    child.terminate()
+                    child.wait(timeout=15)
+                    raise artifacts.DebianArtifactError('golden_build_timeout', 'Debian 13 母镜像构建超时，未发布不完整磁盘')
+                if child.returncode != 0 or not (gvm_out / 'BUILD_OK').is_file():
+                    raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建未正常完成，已保留上一代模板')
+
+                report('importing_golden', 95, '正在发布新代际 Debian 13 母镜像并原子切换')
                 meta = artifacts.import_golden_template(state_dir, disk, efi)
                 report('completed', 100, f'Debian 13 母镜像已构建完成（实占 {meta["allocated_mib"]} MiB）')
                 return meta

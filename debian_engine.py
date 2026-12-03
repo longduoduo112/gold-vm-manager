@@ -1,6 +1,8 @@
 """High-level controller facade for the native Debian 13 ARM64 VZ engine.
 
-Keeps manager.py integration minimal and self-contained. No import side effects.
+Enforces fail-closed live state detection (run.lock + launcher PID + GoldDebianVM PID),
+pre-spawn status reservations, zero-argv VNC opening + clipboard copy via pbcopy stdin,
+and strict gvproxy verification. No import side effects.
 """
 from __future__ import annotations
 
@@ -43,16 +45,21 @@ class DebianController:
         if callable(self._event_cb):
             self._event_cb(vm, action, message, level)
 
-    def _status_file(self, vm_id: str) -> dict:
+    def _status_file(self, vm_id: str) -> tuple[dict | None, bool]:
+        """Return (status_dict_or_None, corrupt_flag)."""
         vdir = dreg.vm_dir(self.state_dir, vm_id)
+        path = vdir / 'status.json'
+        if not path.exists() and not path.is_symlink():
+            return {}, False
         try:
-            data = registry.read_private(vdir / 'status.json', {})
-            return data if isinstance(data, dict) else {}
+            data = registry.read_private(path)
+            if isinstance(data, dict):
+                return data, False
+            return None, True
         except (ValueError, OSError):
-            return {}
+            return None, True
 
-    def _launcher_alive(self, vm_id: str, status: dict) -> int | None:
-        pid = status.get('launcher_pid')
+    def _pid_matches(self, pid: object, predicate) -> int | None:
         if type(pid) is not int or pid <= 1:
             return None
         try:
@@ -65,16 +72,64 @@ class DebianController:
             return None
         if not argv:
             return None
-        has_script = any(Path(a).name == 'debian_launcher.py' for a in argv)
-        has_id = any(argv[i:i + 2] == ['--vm-id', vm_id] for i in range(len(argv) - 1))
-        return pid if (has_script and has_id) else None
+        return pid if predicate(argv) else None
+
+    def _launcher_alive(self, vm_id: str, status: dict) -> int | None:
+        return self._pid_matches(
+            status.get('launcher_pid'),
+            lambda argv: (
+                any(Path(a).name == 'debian_launcher.py' for a in argv)
+                and any(argv[i:i + 2] == ['--vm-id', vm_id] for i in range(len(argv) - 1))
+            ),
+        )
+
+    def _vm_child_alive(self, vm_id: str, status: dict) -> int | None:
+        expected_disk = str(dreg.vm_dir(self.state_dir, vm_id) / 'disk.raw')
+        return self._pid_matches(
+            status.get('vm_pid'),
+            lambda argv: (
+                any(Path(a).name == artifacts.HELPER_NAME for a in argv)
+                and any(argv[i:i + 2] == ['--disk', expected_disk] for i in range(len(argv) - 1))
+            ),
+        )
+
+    def _gvproxy_alive(self, status: dict) -> int | None:
+        return self._pid_matches(
+            status.get('gvproxy_pid'),
+            lambda argv: any(Path(a).name in ('gvproxy', 'gvproxy-darwin') for a in argv),
+        )
 
     def _live_state(self, vm_id: str) -> tuple[str, dict, int | None]:
-        status = self._status_file(vm_id)
-        pid = self._launcher_alive(vm_id, status)
-        if pid is not None:
+        """Fail-closed live state inspection: never treat uncertain/locked state as stopped."""
+        vdir = dreg.vm_dir(self.state_dir, vm_id)
+        status, corrupt = self._status_file(vm_id)
+        locked = dreg.is_vm_run_locked(vdir)
+        if corrupt or status is None:
+            return 'unknown', {}, None
+
+        launcher_pid = self._launcher_alive(vm_id, status)
+        vm_pid = self._vm_child_alive(vm_id, status)
+
+        if launcher_pid is not None:
             st = status.get('state')
-            return ('running' if st in ('starting', 'running') else 'running'), status, pid
+            if st == 'stopping':
+                return 'stopping', status, launcher_pid
+            if st == 'starting':
+                return 'starting', status, launcher_pid
+            return 'running', status, launcher_pid
+
+        # Launcher not positively identified, yet lock held or GoldDebianVM orphan alive -> unknown!
+        if locked or vm_pid is not None:
+            return 'unknown', status, None
+
+        # Pre-spawn reservation still within grace window (5s) -> starting!
+        if status.get('state') == 'starting':
+            started = status.get('started_unix')
+            if isinstance(started, (int, float)) and time.time() - started < 5.0:
+                return 'starting', status, None
+
+        if status.get('state') in ('failed', 'failed-closed'):
+            return 'stopped', status, None
         return 'stopped', status, None
 
     def state(self) -> dict:
@@ -90,13 +145,17 @@ class DebianController:
                 vm_id = entry['vm_id']
                 vm_state, status, _ = self._live_state(vm_id)
                 logical_gib, allocated_mib = dreg.disk_usage_mib(self.state_dir, vm_id)
-                try:
-                    shares = dreg.read_debian_shares(self.state_dir, vm_id)
-                except dreg.DebianRegistryError:
-                    shares = []
+                shares = dreg.read_debian_shares_for_ui(self.state_dir, vm_id)
                 vpn_summary = dreg.read_vpn_summary(self.state_dir, vm_id)
-                active_shares = status.get('active_shares', []) if vm_state == 'running' else []
+                is_active = vm_state in ('starting', 'running', 'stopping')
+                active_shares = status.get('active_shares', []) if is_active else []
                 pkt = status.get('packet_stats') if isinstance(status.get('packet_stats'), dict) else {}
+                last_err = self.errors.get(name)
+                if not last_err and status.get('state') in ('failed', 'failed-closed'):
+                    last_err = f'上次启动或运行异常退出（{status.get("error_type") or "unknown"}）'
+                elif vm_state == 'unknown':
+                    last_err = '虚拟机运行锁或进程状态异常，已锁定删除与修改操作，请先核查进程'
+
                 vms.append({
                     'id': name,
                     'vm_id': vm_id,
@@ -113,6 +172,7 @@ class DebianController:
                     'vpn_configured': bool(entry.get('vpn_configured')),
                     'vpn_summary': vpn_summary,
                     'network': {
+                        'runtime_mode': status.get('network_mode') if is_active else None,
                         'mode': status.get('network_mode', 'protected' if entry.get('vpn_configured') else 'offline'),
                         'protected': True,
                         'packet_counters': pkt.get('counters', {}),
@@ -120,9 +180,9 @@ class DebianController:
                     },
                     'shares': shares,
                     'active_shares': active_shares,
-                    'busy': name in self.operations,
+                    'busy': name in self.operations or vm_state in ('starting', 'stopping'),
                     'operation': self.operations.get(name),
-                    'last_error': self.errors.get(name),
+                    'last_error': last_err,
                     'created_at': entry.get('created_at'),
                 })
 
@@ -141,19 +201,13 @@ class DebianController:
         jid = job.get('job_id')
         if type(pid) is not int or pid <= 1 or type(jid) is not str:
             return False
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return False
-        try:
-            argv = process_identity.arguments(pid)
-        except (OSError, ValueError):
-            return False
-        if not argv:
-            return False
-        has_script = any(Path(a).name == 'debian_builder.py' for a in argv)
-        has_job = any(argv[i:i + 2] == ['--job-id', jid] for i in range(len(argv) - 1))
-        return has_script and has_job
+        return self._pid_matches(
+            pid,
+            lambda argv: (
+                any(Path(a).name == 'debian_builder.py' for a in argv)
+                and any(argv[i:i + 2] == ['--job-id', jid] for i in range(len(argv) - 1))
+            ),
+        ) is not None
 
     def golden_build_status(self) -> dict | None:
         path = self._golden_build_path()
@@ -167,7 +221,9 @@ class DebianController:
         active_phases = ('queued', 'downloading_debian', 'compiling_engine', 'extracting_disk',
                          'installing_desktop_claude', 'importing_golden')
         if phase in active_phases and not self._builder_alive(job):
-            # Worker exited unexpectedly without writing a terminal phase.
+            # Allow brief grace for worker spawn right after pre-spawn queued write.
+            if phase == 'queued' and job.get('pid') is None:
+                return {**job, 'active': True}
             return {
                 **job,
                 'phase': 'interrupted',
@@ -204,11 +260,11 @@ class DebianController:
                 raise DebianControllerError('已有 Debian 13 母镜像正在构建中，请等待当前任务完成', 'busy', 409)
             gstatus = artifacts.golden_status(self.state_dir, source_dir=self.source_dir)
             if not gstatus['gvproxy_ready']:
-                raise DebianControllerError('缺少已授权的 gvproxy-darwin 网络后端，无法构建母镜像', 'gvproxy_missing', 409)
+                raise DebianControllerError('缺少经过 Red Hat 签名的 gvproxy 网络后端，请先点击「准备引擎与 Mihomo」', 'gvproxy_missing', 409)
 
             job_id = uuid.uuid4().hex
             status_path = self._golden_build_path()
-            registry.private_dir(status_path.parent)
+            registry.private_dir(artifacts.debian_root(self.state_dir))
             logs_dir = self.state_dir / 'logs'
             registry.private_dir(logs_dir)
             logfile = logs_dir / f'debian-golden-{job_id[:8]}.log'
@@ -236,9 +292,21 @@ class DebianController:
                 'PYTHONNOUSERSITE': '1',
                 'PYTHONDONTWRITEBYTECODE': '1',
             }
-            if proxy_port is not None:
-                env['http_proxy'] = f'http://127.0.0.1:{proxy_port}'
-                env['https_proxy'] = f'http://127.0.0.1:{proxy_port}'
+
+            # Write queued record BEFORE spawning worker so parent NEVER overwrites worker's terminal failure!
+            now_iso = datetime.now(timezone.utc).isoformat()
+            job = {
+                'version': 1,
+                'job_id': job_id,
+                'pid': None,
+                'phase': 'queued',
+                'progress': 2,
+                'message': '已启动 Debian 13 母镜像构建任务，正在准备官方镜像…',
+                'started_at': now_iso,
+                'updated_at': now_iso,
+                'error': None,
+            }
+            registry.write_private(status_path, job)
 
             with logfile.open('x', encoding='utf-8') as log:
                 os.chmod(logfile, 0o600)
@@ -253,21 +321,8 @@ class DebianController:
                     close_fds=True,
                 )
 
-            now_iso = datetime.now(timezone.utc).isoformat()
-            job = {
-                'version': 1,
-                'job_id': job_id,
-                'pid': proc.pid,
-                'phase': 'queued',
-                'progress': 2,
-                'message': '已启动 Debian 13 母镜像构建任务，正在准备官方镜像…',
-                'started_at': now_iso,
-                'updated_at': now_iso,
-                'error': None,
-            }
-            registry.write_private(status_path, job)
             self._emit('debian-golden', 'build', '已启动从零构建 Debian 13 + Claude Desktop 母镜像任务')
-            return {'ok': True, 'job': {**job, 'active': True}}
+            return {'ok': True, 'job': {**job, 'pid': proc.pid, 'active': True}}
 
     def prepare_golden(self, payload: dict) -> dict:
         if type(payload) is not dict:
@@ -291,22 +346,32 @@ class DebianController:
             except (artifacts.DebianArtifactError, ValueError, OSError) as exc:
                 code = getattr(exc, 'code', 'golden_import_failed')
                 raise DebianControllerError(str(exc), code, 400) from None
-            self._emit('debian-golden', 'prepare', '已通过 APFS 写时复制导入 Debian 13 母镜像')
+            self._emit('debian-golden', 'prepare', '已通过 APFS 写时复制发布新代际 Debian 13 母镜像')
             return {'ok': True, 'template': meta, 'engine': artifacts.golden_status(self.state_dir, source_dir=self.source_dir)}
 
         if mode == 'ensure-tools':
-            if set(payload) - {'mode', 'download_mihomo', 'staged_mihomo_gz'}:
+            if set(payload) - {'mode', 'download_mihomo', 'download_gvproxy', 'staged_mihomo_gz', 'proxy_port'}:
                 raise DebianControllerError('工具准备参数无效')
-            allow_dl = payload.get('download_mihomo') is True
+            allow_dl_mihomo = payload.get('download_mihomo') is True
+            allow_dl_gvproxy = payload.get('download_gvproxy', allow_dl_mihomo) is True
+            proxy_port = payload.get('proxy_port')
+            if proxy_port is not None and (type(proxy_port) is not int or not 1024 <= proxy_port <= 65535):
+                raise DebianControllerError('代理端口无效')
             staged = Path(payload['staged_mihomo_gz']) if isinstance(payload.get('staged_mihomo_gz'), str) else None
             try:
                 artifacts.ensure_helper_binary(self.source_dir, artifacts.debian_root(self.state_dir) / 'bin')
-                if allow_dl or staged is not None:
-                    artifacts.ensure_mihomo_linux(self.state_dir, allow_download=allow_dl, staged_gz=staged)
+                artifacts.ensure_debian_gvproxy(self.state_dir, allow_download=allow_dl_gvproxy)
+                if allow_dl_mihomo or staged is not None:
+                    artifacts.ensure_mihomo_linux(
+                        self.state_dir,
+                        allow_download=allow_dl_mihomo,
+                        staged_gz=staged,
+                        proxy_port=proxy_port,
+                    )
             except (artifacts.DebianArtifactError, ValueError, OSError) as exc:
                 code = getattr(exc, 'code', 'tools_prepare_failed')
                 raise DebianControllerError(str(exc), code, 409) from None
-            self._emit('debian-golden', 'prepare', '已编译签名 GoldDebianVM 引擎并校验依赖')
+            self._emit('debian-golden', 'prepare', '已编译签名 GoldDebianVM、验签 Red Hat gvproxy 并校验 Mihomo')
             return {'ok': True, 'engine': artifacts.golden_status(self.state_dir, source_dir=self.source_dir)}
 
         raise DebianControllerError('不支持的母镜像准备模式（仅支持 import 或 ensure-tools）')
@@ -342,12 +407,12 @@ class DebianController:
             entry = self._require_entry(name)
             vm_state, _, _ = self._live_state(entry['vm_id'])
             if vm_state != 'stopped':
-                raise DebianControllerError('修改独立 VPN 节点前请先正常关机', 'wrong_state', 409)
+                raise DebianControllerError('修改独立 VPN 节点前请先确保虚拟机已完全关机', 'wrong_state', 409)
             try:
                 res = dreg.bind_debian_vpn(self.state_dir, name, payload['vpn_configuration_id'])
             except dreg.DebianRegistryError as exc:
                 raise DebianControllerError(str(exc), exc.code, exc.status) from None
-            self._emit(name, 'vpn', '已绑定独立 VPN 节点与数据包硬锁策略（下次启动生效）')
+            self._emit(name, 'vpn', '已原子绑定独立 VPN 节点与数据包硬锁策略（下次启动生效）')
             return res
 
     def save_shares(self, name: str, payload: dict) -> dict:
@@ -367,7 +432,7 @@ class DebianController:
             except dreg.DebianRegistryError as exc:
                 raise DebianControllerError(str(exc), exc.code, exc.status) from None
             vm_state, _, _ = self._live_state(entry['vm_id'])
-            msg = '共享配置已保存；关机后下次启动生效' if vm_state == 'running' else '共享配置已保存，下次启动时通过 VirtioFS 挂载'
+            msg = '共享配置已保存；关机后下次启动生效' if vm_state != 'stopped' else '共享配置已保存，下次启动时通过 VirtioFS 挂载'
             self._emit(name, 'shares', '已更新 Debian VM 共享目录配置')
             return {'ok': True, 'shares': shares, 'message': msg}
 
@@ -380,7 +445,11 @@ class DebianController:
                 raise DebianControllerError('此 VM 正在执行操作，请稍后再删除', 'busy', 409)
             vm_state, _, _ = self._live_state(entry['vm_id'])
             if vm_state != 'stopped':
-                raise DebianControllerError('删除前请先正常关机；本操作不会自动强制停止运行中的 VM', 'wrong_state', 409)
+                raise DebianControllerError(
+                    '删除前请先正常关机；运行中、关机中或状态异常的 VM 禁止删除',
+                    'wrong_state',
+                    409,
+                )
             try:
                 res = dreg.delete_debian_vm(
                     self.state_dir,
@@ -401,11 +470,21 @@ class DebianController:
             raise DebianControllerError('未知 Debian 虚拟机', 'unknown_vm', 404)
         return entry
 
+    def _verify_gvproxy_listening(self, status: dict, vnc_port: int) -> None:
+        gv_pid = self._gvproxy_alive(status)
+        if gv_pid is None:
+            raise DebianControllerError('当前 VM 的 gvproxy 网络进程未就绪，已拒绝连接本地端口', 'vnc_unverified', 409)
+        try:
+            with socket.create_connection(('127.0.0.1', vnc_port), timeout=1.5):
+                pass
+        except OSError:
+            raise DebianControllerError('桌面 VNC 仍在启动中（通常需 5 秒），请稍后再点打开桌面', 'vnc_not_ready', 409) from None
+
     def action(self, name: str, payload: dict) -> dict:
         if type(payload) is not dict or set(payload) - {'action', 'confirm_name', 'network_mode'}:
             raise DebianControllerError('操作请求格式错误')
         act = payload.get('action')
-        if act not in ('start', 'shutdown', 'force-stop', 'open-vnc'):
+        if act not in ('start', 'shutdown', 'force-stop', 'open-vnc', 'copy-vnc-password'):
             raise DebianControllerError('不支持此 Debian VM 操作')
         if act == 'force-stop' and payload.get('confirm_name') != name:
             raise DebianControllerError('强制停止需要在对话框中确认虚拟机名称', 'confirmation_required', 400)
@@ -418,8 +497,10 @@ class DebianController:
             vm_state, status, pid = self._live_state(vm_id)
 
             if act == 'start':
-                if vm_state == 'running':
-                    return {'ok': True, 'message': '此 Debian VM 已在运行中'}
+                if vm_state in ('starting', 'running', 'stopping'):
+                    return {'ok': True, 'message': '此 Debian VM 已在运行或过渡状态中'}
+                if vm_state == 'unknown':
+                    raise DebianControllerError('虚拟机状态异常或存在未释放运行锁，已拒绝重复启动', 'unknown_state', 409)
                 requested_mode = payload.get('network_mode')
                 if requested_mode is None:
                     mode = 'protected' if entry.get('vpn_configured') else 'offline'
@@ -429,62 +510,83 @@ class DebianController:
                     raise DebianControllerError('不支持的网络模式（仅支持 protected 或 offline）')
                 if mode == 'protected' and not entry.get('vpn_configured'):
                     raise DebianControllerError('请先为此虚拟机绑定独立 VPN 节点，或选择离线沙箱模式启动', 'vpn_required', 409)
-                if mode == 'protected':
-                    # Fail closed before spawning launcher if mihomo or gvproxy is missing.
-                    gstatus = artifacts.golden_status(self.state_dir, source_dir=self.source_dir)
-                    if not gstatus['mihomo_ready']:
-                        raise DebianControllerError('缺少已校验的 Linux ARM64 Mihomo 核心，请先在准备工具中下载校验', 'mihomo_missing', 409)
-                    if not gstatus['gvproxy_ready']:
-                        raise DebianControllerError('缺少已授权的 gvproxy 网络后端，请先准备网络后端', 'gvproxy_missing', 409)
-                else:
-                    gstatus = artifacts.golden_status(self.state_dir, source_dir=self.source_dir)
-                    if not gstatus['gvproxy_ready']:
-                        raise DebianControllerError('缺少已授权的 gvproxy 网络后端', 'gvproxy_missing', 409)
 
-                self._spawn_launcher(name, vm_id, mode)
-                msg = ('正在启动受保护 Debian 13 虚拟机（独立 Mihomo + PacketPolicy 硬锁出口）'
+                gstatus = artifacts.golden_status(self.state_dir, source_dir=self.source_dir)
+                if not gstatus['gvproxy_ready']:
+                    raise DebianControllerError('缺少经 Red Hat 签名的 gvproxy 网络后端，请先点击「准备引擎与 Mihomo」', 'gvproxy_missing', 409)
+                if mode == 'protected' and not gstatus['mihomo_ready']:
+                    raise DebianControllerError('缺少已校验的 Linux ARM64 Mihomo 核心，请先在准备工具中下载校验', 'mihomo_missing', 409)
+
+                self._spawn_launcher(name, vm_id, mode, entry['vnc_port'])
+                msg = ('正在启动受保护 Debian 13 虚拟机（独立 Mihomo + DebianPacketPolicy 硬锁出口）'
                        if mode == 'protected'
                        else '正在以纯离线沙箱模式启动 Debian 13 虚拟机（无外网出口）')
                 self._emit(name, 'start', msg)
                 return {'ok': True, 'message': msg, 'network_mode': mode}
 
             if act == 'shutdown':
-                if vm_state != 'running' or pid is None:
+                if vm_state not in ('running', 'stopping') or pid is None:
                     raise DebianControllerError('此 VM 未在运行中', 'wrong_state', 409)
                 os.kill(pid, signal.SIGUSR2)
-                self._emit(name, 'shutdown', '已发送 ACPI 正常关机信号')
-                return {'ok': True, 'message': '已请求 Debian 正常关机'}
+                self._emit(name, 'shutdown', '已发送 ACPI 正常关机请求（不会自动强停）')
+                return {'ok': True, 'message': '已请求 Debian 正常关机；如长时间未响应请手动选择强制停止'}
 
             if act == 'force-stop':
-                if vm_state != 'running' or pid is None:
+                if vm_state not in ('starting', 'running', 'stopping') or pid is None:
                     raise DebianControllerError('此 VM 未在运行中', 'wrong_state', 409)
                 os.kill(pid, signal.SIGTERM)
-                self._emit(name, 'force-stop', '已发送停止信号（用户明确确认）')
-                return {'ok': True, 'message': '正在停止 Debian 虚拟机'}
+                self._emit(name, 'force-stop', '已发送强制停止信号（用户明确确认）')
+                return {'ok': True, 'message': '正在强制停止 Debian 虚拟机'}
 
             if act == 'open-vnc':
                 if vm_state != 'running':
                     raise DebianControllerError('请先启动虚拟机再打开桌面窗口', 'wrong_state', 409)
                 vnc_port = int(entry['vnc_port'])
-                # Check loopback port is accepting before launching macOS Screen Sharing.
-                try:
-                    with socket.create_connection(('127.0.0.1', vnc_port), timeout=1.5):
-                        pass
-                except OSError:
-                    raise DebianControllerError('桌面 VNC 仍在启动中（通常需 5 秒），请稍后再点打开桌面', 'vnc_not_ready', 409) from None
-                password = dreg.read_vnc_password(self.state_dir, vm_id)
+                self._verify_gvproxy_listening(status, vnc_port)
+                # Never pass VNC password in command-line argv!
                 res = subprocess.run(
-                    ['/usr/bin/open', f'vnc://:{password}@127.0.0.1:{vnc_port}'],
+                    ['/usr/bin/open', f'vnc://127.0.0.1:{vnc_port}'],
                     stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False,
                 )
                 if res.returncode != 0:
                     raise DebianControllerError('无法拉起 macOS 屏幕共享窗口', 'open_vnc_failed', 500)
-                self._emit(name, 'open-vnc', f'已通过本机回环端口 127.0.0.1:{vnc_port} 打开桌面窗口')
-                return {'ok': True, 'message': '已打开 macOS 屏幕共享桌面窗口'}
+                self._emit(name, 'open-vnc', f'已通过本机回环端口 127.0.0.1:{vnc_port} 打开桌面（不含明文密码参数）')
+                return {'ok': True, 'message': '已打开 macOS 屏幕共享窗口；若提示输入密码，请点「复制 VNC 密码」后粘贴'}
+
+            if act == 'copy-vnc-password':
+                if vm_state != 'running':
+                    raise DebianControllerError('仅可在虚拟机运行时复制本次桌面密码', 'wrong_state', 409)
+                password = dreg.read_vnc_password(self.state_dir, vm_id)
+                # Deliver directly to macOS clipboard via pbcopy stdin: never in argv, never in HTTP JSON!
+                res = subprocess.run(
+                    ['/usr/bin/pbcopy'],
+                    input=password.encode('utf-8'),
+                    capture_output=True, timeout=5, check=False,
+                )
+                if res.returncode != 0:
+                    raise DebianControllerError('无法写入系统剪贴板', 'clipboard_failed', 500)
+                return {'ok': True, 'message': '已将此虚拟机的 VNC 密码复制到剪贴板，在屏幕共享窗口按 ⌘V 粘贴即可'}
 
         raise DebianControllerError('未知操作')
 
-    def _spawn_launcher(self, name: str, vm_id: str, network_mode: str) -> None:
+    def _spawn_launcher(self, name: str, vm_id: str, network_mode: str, vnc_port: int) -> None:
+        vdir = dreg.vm_dir(self.state_dir, vm_id)
+        # Write starting reservation BEFORE Popen so _live_state never reports stopped during startup window!
+        registry.write_private(vdir / 'status.json', {
+            'version': 1,
+            'vm_id': vm_id,
+            'state': 'starting',
+            'network_mode': network_mode,
+            'network_protected': True,
+            'launcher_pid': None,
+            'vm_pid': None,
+            'gvproxy_pid': None,
+            'vnc_port': vnc_port,
+            'vnc_ready': False,
+            'started_unix': time.time(),
+            'active_shares': [],
+            'packet_stats': {},
+        })
         logs_dir = self.state_dir / 'logs'
         registry.private_dir(logs_dir)
         logfile = logs_dir / f'debian-{vm_id[:8]}-{datetime.now().strftime("%Y%m%d-%H%M%S")}.log'

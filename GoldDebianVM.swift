@@ -206,37 +206,38 @@ do {
     let delegate = VMDelegate()
     vm.delegate = delegate
 
-    var stopRequested = false
-    func gracefulShutdown(_ reason: String, forceAfterSeconds: Double) {
-        if stopRequested {
-            return
-        }
-        stopRequested = true
-        fputs("[GoldDebianVM] \(reason), requesting ACPI guest shutdown...\n", stderr)
+    var forceStopRequested = false
+    func requestGracefulShutdown() {
+        fputs("[GoldDebianVM] SIGUSR2 received, sending ACPI shutdown request (no forced kill)...\n", stderr)
         do {
             try vm.requestStop()
-            DispatchQueue.main.asyncAfter(deadline: .now() + forceAfterSeconds) {
-                fputs("[GoldDebianVM] ACPI shutdown deadline reached, stopping VM.\n", stderr)
-                vm.stop { _ in exit(0) }
-            }
         } catch {
-            vm.stop { _ in exit(0) }
+            fputs("[GoldDebianVM] ACPI requestStop error: \(error.localizedDescription)\n", stderr)
         }
+    }
+
+    func forceStopVM(_ reason: String) {
+        if forceStopRequested {
+            return
+        }
+        forceStopRequested = true
+        fputs("[GoldDebianVM] \(reason), stopping VM...\n", stderr)
+        vm.stop { _ in exit(0) }
     }
 
     signal(SIGUSR2, SIG_IGN)
     let sigUsr2 = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
-    sigUsr2.setEventHandler { gracefulShutdown("SIGUSR2 received", forceAfterSeconds: 20.0) }
+    sigUsr2.setEventHandler { requestGracefulShutdown() }
     sigUsr2.resume()
 
     signal(SIGTERM, SIG_IGN)
     let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-    sigTerm.setEventHandler { gracefulShutdown("SIGTERM received", forceAfterSeconds: 10.0) }
+    sigTerm.setEventHandler { forceStopVM("SIGTERM received") }
     sigTerm.resume()
 
     signal(SIGINT, SIG_IGN)
     let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-    sigInt.setEventHandler { gracefulShutdown("SIGINT received", forceAfterSeconds: 8.0) }
+    sigInt.setEventHandler { forceStopVM("SIGINT received") }
     sigInt.resume()
 
     let startTs = Date()
