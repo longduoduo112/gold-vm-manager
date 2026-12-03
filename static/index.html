@@ -45,15 +45,24 @@
       <section class="page-heading"><div><h1>虚拟机</h1><p>你的本地环境，一目了然。</p></div><div class="heading-badge"><span class="tiny-dot"></span> Gold VM Manager <span id="app-version"></span></div></section>
       <section id="connection-banner" class="banner" hidden aria-live="polite"></section>
       <section class="host-overview" aria-label="本机资源"><div class="host-title"><span class="host-symbol" aria-hidden="true">⌘</span><div><strong>本机资源</strong><span>HOST MACHINE</span></div></div><div class="host-metric"><span>处理器</span><strong id="host-cpu">—</strong></div><div class="host-metric"><span>统一内存</span><strong id="host-memory">—</strong></div><div class="host-metric"><span>可用磁盘</span><strong id="host-disk">—</strong></div><div class="host-summary"><span id="running-count">—</span><small>台虚拟机运行中</small></div></section>
-      <section id="build-job" class="banner" hidden aria-live="polite"></section>
-      <section id="initialization-job" class="banner" hidden aria-live="polite"></section>
-      <section id="vm-overview" class="vm-overview" aria-label="虚拟机概览"></section>
-      <div class="section-heading"><h2>虚拟机管理</h2><span>操作与共享目录</span></div>
-      <section id="workspace-detail" class="workspace-detail" aria-label="当前虚拟机"><div class="loading-panel"><span class="loading-ring" aria-hidden="true"></span><h2>正在连接你的工作空间</h2><p>从本机读取真实状态，不预填演示数据。</p></div></section>
-      <section id="debian-section" class="debian-section" aria-label="Debian 13 轻量虚拟机">
-        <div class="section-heading"><h2>Debian 13 轻量引擎</h2><span>原生 Apple Virtualization · 零 Tart · PacketPolicy 硬锁</span></div>
+      <section id="debian-section" class="debian-section debian-featured" aria-label="Debian 13 轻量虚拟机">
+        <div class="debian-hero-head">
+          <div>
+            <div class="debian-hero-kicker">主推主力引擎 · 零 Tart · ~700 MiB 内存 · ~3 GiB 磁盘</div>
+            <h2>Debian 13 轻量虚拟机</h2>
+            <p class="debian-hero-sub">Apple 原生 Virtualization · 每台独立 Mihomo + 防泄漏硬锁 · APFS 毫秒级多开</p>
+          </div>
+          <span class="debian-hero-badge">RECOMMENDED · 2/3 WORKSPACE</span>
+        </div>
         <div id="debian-engine-bar" class="debian-engine-bar"></div>
         <div id="debian-vm-list" class="debian-vm-list"></div>
+      </section>
+      <section class="tart-secondary-section" aria-label="macOS Tart 虚拟机">
+        <div class="section-heading tart-secondary-head"><h2>macOS Tart 虚拟机</h2><span>传统 macOS 兼容引擎（次要区）</span></div>
+        <section id="build-job" class="banner" hidden aria-live="polite"></section>
+        <section id="initialization-job" class="banner" hidden aria-live="polite"></section>
+        <section id="vm-overview" class="vm-overview" aria-label="虚拟机概览"></section>
+        <section id="workspace-detail" class="workspace-detail" aria-label="当前虚拟机"><div class="loading-panel"><span class="loading-ring" aria-hidden="true"></span><h2>正在连接你的工作空间</h2><p>从本机读取真实状态，不预填演示数据。</p></div></section>
       </section>
       <section class="activity-section"><div class="section-heading"><h2>最近动态</h2><span>由本机服务提供</span></div><div id="activity-list" class="activity-list"><p class="empty-inline">连接后显示操作记录</p></div></section>
       <footer class="page-footer"><span>GOLD / LOCAL COMPUTING, CONSIDERED.</span><span>共享目录只在下次冷启动时应用；恢复不会更新挂载。</span></footer>
