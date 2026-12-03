@@ -1057,12 +1057,12 @@
   function buildProgress(f, prefix) {
     const pct = Number(f.build.progress || 0);
     const wrap = el('div', 'debian-build-progress');
-    wrap.append(el('p', 'debian-step-progress-label', `${prefix}${PHASES[f.build.phase] || '正在准备'}…（${pct}%）`));
+    wrap.append(el('p', 'debian-step-progress-label', `${prefix}${PHASES[f.build.phase] || '正在准备'}…（总体进度 ${pct}%）`));
     const prog = el('progress', 'debian-progress');
     prog.max = 100;
     prog.value = pct;
-    if (f.build.message) prog.title = f.build.message;
     wrap.append(prog);
+    if (f.build.message) wrap.append(el('p', 'debian-step-progress-label', f.build.message));
     return wrap;
   }
 

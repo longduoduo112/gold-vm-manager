@@ -2,6 +2,7 @@
 """Double-click entry: reuse the authenticated local controller, or start it."""
 import json
 import os
+import process_identity
 from pathlib import Path
 import socket
 import stat
@@ -15,11 +16,11 @@ HERE=Path(__file__).resolve().parent
 HOME=Path.home()
 STATE=HOME/'Library/Application Support/GoldVMManager'
 PORT=18765
-CONTROLLER_VERSION='1.5.3'
+CONTROLLER_VERSION='1.7.3'
 OPENER=build_opener(ProxyHandler({}))
 
 
-def running_info(*, required_version=None, required_star=False, required_debian=False):
+def running_info(*, required_version=None, required_star=False, required_debian=False, required_source=None):
     path=STATE/'server.json'
     if path.is_symlink() or not path.exists():return None
     try:
@@ -30,6 +31,9 @@ def running_info(*, required_version=None, required_star=False, required_debian=
         if info.get('app')!='gold-vm-manager' or type(info.get('port')) is not int or info['port']!=PORT:return None
         if type(info.get('pid')) is not int or info['pid']<=1 or not isinstance(info.get('token'),str):return None
         os.kill(info['pid'],0)
+        if required_source is not None:
+            argv = process_identity.arguments(info['pid'])
+            if argv[1:2] != [str(required_source / 'manager.py')]:return None
         base='http://127.0.0.1:'+str(PORT)
         req=Request(base+'/api/state',headers={'Authorization':'Bearer '+info['token'],'Origin':base})
         with OPENER.open(req,timeout=3) as response:data=json.load(response)
@@ -51,7 +55,7 @@ def main():
     STATE.mkdir(parents=True,mode=0o700,exist_ok=True)
     s=STATE.stat()
     if s.st_uid!=os.getuid() or s.st_mode&0o077:raise SystemExit('Application state must be private')
-    info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True)
+    info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True,required_source=HERE)
     if info is None:
         test=socket.socket()
         test.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
@@ -70,7 +74,7 @@ def main():
                              stderr=subprocess.STDOUT,start_new_session=True,close_fds=True)
         deadline=time.monotonic()+12
         while time.monotonic()<deadline:
-            info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True)
+            info=running_info(required_version=CONTROLLER_VERSION,required_star=True,required_debian=True,required_source=HERE)
             if info:break
             time.sleep(.2)
         if info is None:raise SystemExit('Controller did not become ready; see private controller.log')

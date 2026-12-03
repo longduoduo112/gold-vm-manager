@@ -2,7 +2,7 @@
 
 Create a dedicated macOS VM for Claude Code on your Apple Silicon Mac. When Claude needs a project from your Mac, choose a project folder to share. Shared project folders are read-only by default.
 
-**[Install Gold VM Manager](#install-the-manager-host-mac)** · [Download the v1.5.3 source](https://github.com/wbw20000/gold-vm-manager/releases/tag/v1.5.3) · [简体中文](README.md)
+**[Install Gold VM Manager](#install-the-manager-host-mac)** · [Download for macOS](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.3/Gold-VM-Manager-1.7.3-arm64.dmg) · [简体中文](README.md)
 
 [![Create a macOS VM, install the four apps, import the YAML profile, and read a project file with Claude Code](docs/media/full-walkthrough.gif)](docs/media/full-walkthrough.gif?raw=true)
 *Illustrated walkthrough of v1.5.0 (1 min 58 s, in Chinese). The screens use demo data and show an example Claude response.*
@@ -16,8 +16,8 @@ First setup uses ordinary networking. After setup, Protected Start restricts out
 ## Install the manager (host Mac)
 
 1. **Check first:** Apple Silicon, macOS **26.6.2** (validated version), Apple Command Line Tools or Xcode, system Python 3.9+, and system Ruby with Psych. Version 1.5.1 accepts whole-number disk sizes from **30 to 1024 GiB**, default 50. For a 30 GiB guest on a single host volume, allow **42 GiB** free when reusing the reviewed IPSW cache, or **62 GiB** for a new download or local import. Small disks leave less room for apps and updates. The previous 1.5.0 release has a 50 GiB minimum and an 82 GiB preflight.
-2. On the [v1.5.3 release page](https://github.com/wbw20000/gold-vm-manager/releases/tag/v1.5.3), download **Source code (zip)** and extract it. Double-click [Install.command](Install.command) or run `./Install.command` from the source directory. Open **Gold VM 管理器** in `~/Applications`.
-3. This is a **locally ad-hoc signed source build**, not a notarized app download. It neither overwrites an existing app nor starts a VM. Leave Gatekeeper enabled. See [build options](SOURCE_INSTALL.md) for a side-by-side installation.
+2. Download the [v1.7.3 disk image](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.3/Gold-VM-Manager-1.7.3-arm64.dmg), open it, and copy the app to Applications. If the local service is unavailable after upgrading, let any active jobs finish, restart the Mac, and open the new app.
+3. This build is ad-hoc signed and has no Apple notarization. For a local source build, see the [source installation guide](SOURCE_INSTALL.md).
 
 ## Download and fill in the YAML (host Mac)
 

@@ -21,6 +21,7 @@ from pathlib import Path
 import selectors
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -31,6 +32,36 @@ import debian_artifacts as artifacts
 import managed_registry as registry
 
 GUEST_MAC = '52:54:00:12:34:5e'
+
+
+BUILD_STEPS = {
+    'STEP=gui_deps': (55, '正在准备桌面和 Chromium'),
+    'STEP=claude_desktop': (75, '正在准备 Claude Desktop 签名密钥和软件包'),
+    'STEP=claude_cli': (88, '正在安装 Claude Code CLI 并清理缓存'),
+}
+
+
+def _guest_marker(path: Path) -> str:
+    # The guest controls this directory. Only read small regular files.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return ''
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ''
+        return os.read(fd, 128).decode('ascii', errors='replace').strip()
+    finally:
+        os.close(fd)
+
+
+def _guest_failure(path: Path) -> artifacts.DebianArtifactError:
+    fields = _guest_marker(path).split()
+    stages = {'setup': '初始化', 'gui_deps': '桌面依赖安装', 'signing_key': 'Anthropic 签名密钥下载或校验',
+              'claude_desktop': 'Claude Desktop 软件包安装', 'claude_cli': 'Claude Code CLI 安装及收尾'}
+    stage = stages.get(fields[0], '环境准备') if fields else '环境准备'
+    code = fields[1] if len(fields) == 2 and fields[1].isascii() and fields[1].isdigit() else '未知'
+    return artifacts.DebianArtifactError('golden_build_failed', f'{stage}失败（退出码 {code}）')
 
 
 def _now_iso() -> str:
@@ -82,7 +113,7 @@ def ensure_debian_base_tar(
     if target.is_file() and not target.is_symlink():
         if target.stat().st_size == artifacts.DEBIAN_13_IMAGE.size_bytes and artifacts.sha256_file(target) == artifacts.DEBIAN_13_IMAGE.sha256:
             if callable(progress_cb):
-                progress_cb('downloading_debian', 25, '已命中本地缓存且 SHA-256 校验通过的 Debian 13 官方镜像')
+                progress_cb('downloading_debian', 37, '已命中本地缓存且 SHA-256 校验通过的 Debian 13 官方镜像')
             return target
 
     fd, tmp_name = tempfile.mkstemp(prefix='.debian13-', suffix='.tar.xz.part', dir=str(cdir))
@@ -92,7 +123,8 @@ def ensure_debian_base_tar(
         with artifacts.pinned_urlopen(artifacts.DEBIAN_13_IMAGE, timeout=300, proxy_port=proxy_port) as resp, tmp_path.open('wb') as out:
             h = hashlib.sha256()
             total = 0
-            last_report = 0.0
+            last_report = time.monotonic()
+            last_total = 0
             while True:
                 chunk = resp.read(512 * 1024)
                 if not chunk:
@@ -103,11 +135,14 @@ def ensure_debian_base_tar(
                 h.update(chunk)
                 out.write(chunk)
                 now = time.monotonic()
-                if callable(progress_cb) and now - last_report >= 1.5:
-                    pct = 5 + int(20 * min(1.0, total / artifacts.DEBIAN_13_IMAGE.size_bytes))
+                if callable(progress_cb) and (now - last_report >= 1.5 or total == artifacts.DEBIAN_13_IMAGE.size_bytes):
+                    fraction = min(1.0, total / artifacts.DEBIAN_13_IMAGE.size_bytes)
+                    pct = 26 + int(11 * fraction)
+                    speed = (total - last_total) / max(now - last_report, 0.001) / 1048576
                     mib = total / (1024 * 1024)
-                    progress_cb('downloading_debian', pct, f'正在下载官方 Debian 13 ARM64 镜像（{mib:.1f} / 209.6 MiB）')
+                    progress_cb('downloading_debian', pct, f'正在下载官方 Debian 13 ARM64 镜像（{fraction:.1%}，{mib:.1f} / {artifacts.DEBIAN_13_IMAGE.size_bytes / 1048576:.1f} MiB，{speed:.2f} MiB/s）')
                     last_report = now
+                    last_total = total
             out.flush()
             os.fsync(out.fileno())
         if total != artifacts.DEBIAN_13_IMAGE.size_bytes or h.hexdigest() != artifacts.DEBIAN_13_IMAGE.sha256:
@@ -137,8 +172,11 @@ def _make_builder_seed(seed_iso: Path, *, work_root: Path, proxy_port: int | Non
     script = f"""#!/usr/bin/env bash
 set -euo pipefail
 mkdir -p /mnt/gvm-out
-mount -t virtiofs gvm-out /mnt/gvm-out || true
+mount -t virtiofs gvm-out /mnt/gvm-out
 exec > >(tee /mnt/gvm-out/build.log /dev/hvc0) 2>&1
+# Notify the host even when cloud-init leaves the VM running after a failed command.
+stage=setup
+trap 'rc=$?; if ((rc)); then echo "$stage $rc" > /mnt/gvm-out/failed.tmp; mv /mnt/gvm-out/failed.tmp /mnt/gvm-out/failed; poweroff; fi' EXIT
 export DEBIAN_FRONTEND=noninteractive
 {proxy_lines}
 cat <<'APTCFG' > /etc/apt/apt.conf.d/80gold-retries
@@ -146,22 +184,32 @@ Acquire::Retries "5";
 Acquire::http::Timeout "30";
 APTCFG
 
+install_packages() {{
+  apt-get -o APT::Status-Fd=3 install -y "$@" 3> >(while IFS=: read -r kind pkg pct rest; do
+    if [[ $kind == dlstatus || $kind == pmstatus ]]; then
+      echo "$stage $kind $pct" > /mnt/gvm-out/apt.tmp
+      mv /mnt/gvm-out/apt.tmp /mnt/gvm-out/apt
+    fi
+  done)
+}}
+
+stage=gui_deps
 echo "STEP=gui_deps" > /mnt/gvm-out/step.txt
 apt-get update -y
-apt-get install -y --no-install-recommends \\
+install_packages --no-install-recommends \\
   ca-certificates curl gnupg dbus-x11 xauth x11-xserver-utils \\
   openbox tint2 lxterminal tigervnc-standalone-server tigervnc-tools \\
   chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\
   libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libasound2t64 libgtk-3-0
 
+stage=signing_key
 echo "STEP=claude_desktop" > /mnt/gvm-out/step.txt
 mkdir -p /etc/apt/keyrings
-curl -fsSL https://downloads.claude.ai/claude-desktop/apt/gpg.key -o /tmp/anthropic.asc
+curl --connect-timeout 15 --max-time 90 --retry 2 -fsSL https://downloads.claude.ai/claude-desktop/key.asc -o /tmp/anthropic.asc
 # Enforce exact single primary key fingerprint matching pinned Anthropic signing key
 PRIMARY_FPRS="$(gpg --show-keys --with-colons /tmp/anthropic.asc | awk -F: '/^pub:/ {{want=1; next}} want && /^fpr:/ {{print $10; want=0}}')"
 if [ "$PRIMARY_FPRS" != "{artifacts.ANTHROPIC_APT_GPG_FPR}" ]; then
   echo "ERROR: Anthropic primary GPG fingerprint mismatch: $PRIMARY_FPRS"
-  poweroff
   exit 1
 fi
 gpg --dearmor < /tmp/anthropic.asc > /etc/apt/keyrings/anthropic-claude.gpg
@@ -177,9 +225,11 @@ Architectures: arm64
 Signed-By: /etc/apt/keyrings/anthropic-claude.gpg
 REPO
 
+stage=claude_desktop
 apt-get update -y
-apt-get install -y claude-desktop
+install_packages claude-desktop
 
+stage=claude_cli
 echo "STEP=claude_cli" > /mnt/gvm-out/step.txt
 id -u golduser >/dev/null 2>&1 || useradd -m -s /bin/bash golduser
 su - golduser -c 'curl -fsSL https://claude.ai/install.sh | bash'
@@ -341,18 +391,36 @@ def build_golden_template(
                 sel.register(backend_sock, selectors.EVENT_READ, 'from_gv')
                 t_end = time.monotonic() + 1200.0
                 last_step = ''
+                last_poll = time.monotonic() - 2
+                received = 0
+                failure_path = gvm_out / 'failed'
                 while child.poll() is None and time.monotonic() < t_end:
                     step_file = gvm_out / 'step.txt'
-                    if step_file.is_file():
-                        cur = step_file.read_text(encoding='utf-8', errors='ignore').strip()
-                        if cur != last_step:
-                            last_step = cur
-                            if cur == 'STEP=gui_deps':
-                                report('installing_desktop_claude', 55, '正在安装 Openbox、TigerVNC、tint2 任务栏、Chromium 与中文字体')
-                            elif cur == 'STEP=claude_desktop':
-                                report('installing_desktop_claude', 75, '正在校验 Anthropic GPG 指纹并安装官方 ARM64 Claude Desktop')
-                            elif cur == 'STEP=claude_cli':
-                                report('installing_desktop_claude', 88, '正在安装官方 Claude Code CLI 并清理安装缓存')
+                    now = time.monotonic()
+                    if now - last_poll >= 1:
+                        if failure_path.exists():
+                            raise _guest_failure(failure_path)
+                        cur = _guest_marker(step_file)
+                        if cur in BUILD_STEPS:
+                            pct, message = BUILD_STEPS[cur]
+                            apt_file = gvm_out / 'apt'
+                            if apt_file.is_file():
+                                fields = _guest_marker(apt_file).split()
+                                if len(fields) == 3 and fields[0] == cur.removeprefix('STEP='):
+                                    try:
+                                        percent = float(fields[2])
+                                    except ValueError:
+                                        percent = -1
+                                    if 0 <= percent <= 100 and fields[1] in ('dlstatus', 'pmstatus'):
+                                        action = '软件包下载' if fields[1] == 'dlstatus' else '软件包安装'
+                                        message += f' · {action} {percent:.1f}%'
+                            rate = received / (now - last_poll) / 1048576
+                            message += f' · 虚拟机接收 {rate:.2f} MiB/s'
+                            if message != last_step:
+                                report('installing_desktop_claude', pct, message)
+                                last_step = message
+                        received = 0
+                        last_poll = now
                     for key, _ in sel.select(timeout=0.05):
                         try:
                             data, _, flags, _ = key.fileobj.recvmsg(4096)
@@ -362,7 +430,9 @@ def build_golden_template(
                             continue
                         target = backend_sock if key.data == 'from_vm' else host_sock
                         try:
-                            target.send(data)
+                            sent = target.send(data)
+                            if key.data == 'from_gv':
+                                received += sent
                         except OSError as exc:
                             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
                                 pass
@@ -374,6 +444,8 @@ def build_golden_template(
                     child.terminate()
                     child.wait(timeout=15)
                     raise artifacts.DebianArtifactError('golden_build_timeout', 'Debian 13 母镜像构建超时，未发布不完整磁盘')
+                if failure_path.exists():
+                    raise _guest_failure(failure_path)
                 if child.returncode != 0 or not (gvm_out / 'BUILD_OK').is_file():
                     raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建未正常完成，已保留上一代模板')
 
