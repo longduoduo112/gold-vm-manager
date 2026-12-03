@@ -298,11 +298,10 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
                 self.assertNotIn(pw, json.dumps(result))
                 launch.assert_called_once_with(Path('/test/viewer'), vm['vnc_port'], pw)
             with patch.object(debian_engine, '_tigervnc_viewer', return_value=None):
-                res_open = ctrl.action('vnc-safe', {'action': 'open-vnc'})
-            self.assertTrue(res_open['ok'])
-            open_argv = run_mock.call_args.args[0]
-            self.assertEqual(open_argv, ['/usr/bin/open', f'vnc://127.0.0.1:{vm["vnc_port"]}'])
-            self.assertNotIn(pw, ' '.join(open_argv))
+                with self.assertRaises(debian_engine.DebianControllerError) as ctx:
+                    ctrl.action('vnc-safe', {'action': 'open-vnc'})
+                self.assertEqual(ctx.exception.code, 'viewer_missing')
+                run_mock.assert_not_called()
 
             res_copy = ctrl.action('vnc-safe', {'action': 'copy-vnc-password'})
             self.assertTrue(res_copy['ok'])

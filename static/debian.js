@@ -558,32 +558,10 @@
     });
   }
 
-  // Open first, copy the password only once the desktop really opened: if the desktop isn't ready
-  // yet (backend vnc_not_ready), the user's clipboard is left alone.
   function handleOpenDesktop(vm) {
     return withBusy(async () => {
       const result = await act(vm, 'open-vnc');
-      if (result?.viewer === 'tigervnc') {
-        showNotice(result.message);
-        return;
-      }
-      let copied = false;
-      try {
-        await act(vm, 'copy-vnc-password');
-        copied = true;
-      } catch (_) {
-        copied = false;
-      }
-      showNotice(copied
-        ? '已打开桌面。登录密码已复制，在弹出的窗口里按 ⌘V 粘贴。'
-        : '已打开桌面。密码没能自动复制，可以在「⋯」里点「再次复制登录密码」。');
-    }, vm);
-  }
-
-  function handleCopyPassword(vm) {
-    return withBusy(async () => {
-      await act(vm, 'copy-vnc-password');
-      showNotice('登录密码已复制');
+      showNotice(result.message);
     }, vm);
   }
 
@@ -986,7 +964,6 @@
       row.append(btn('关机', 'button button-secondary', () => handleShutdown(latestVM(vm)), { disabled: dis, key: k('shutdown') }));
       row.append(menuFor(vm, [
         shareItem,
-        { label: '再次复制登录密码', onClick: () => handleCopyPassword(latestVM(vm)) },
         forceItem,
       ]));
     } else if (vm.state === 'starting' || vm.state === 'stopping') {

@@ -610,19 +610,14 @@ class DebianController:
                 if not status.get('vnc_ready'):
                     raise DebianControllerError('桌面服务仍在启动，请稍后再试', 'vnc_not_ready', 409)
                 viewer = _tigervnc_viewer()
-                if viewer is not None:
-                    _open_tigervnc(viewer, vnc_port, dreg.read_vnc_password(self.state_dir, vm_id))
-                    self._emit(name, 'open-vnc', '已启动 TigerVNC 桌面连接')
-                    return {'ok': True, 'viewer': 'tigervnc', 'message': '已启动 TigerVNC，正在连接桌面'}
-                # Never pass VNC password in command-line argv!
-                res = subprocess.run(
-                    ['/usr/bin/open', f'vnc://127.0.0.1:{vnc_port}'],
-                    stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False,
-                )
-                if res.returncode != 0:
-                    raise DebianControllerError('无法拉起 macOS 屏幕共享窗口', 'open_vnc_failed', 500)
-                self._emit(name, 'open-vnc', f'已通过本机回环端口 127.0.0.1:{vnc_port} 打开桌面（不含明文密码参数）')
-                return {'ok': True, 'message': '已打开 macOS 屏幕共享窗口；若提示输入密码，请点「复制 VNC 密码」后粘贴'}
+                if viewer is None:
+                    raise DebianControllerError(
+                        '打开桌面需要 TigerVNC。请安装 TigerVNC.app 到“应用程序”，然后再点「打开桌面」。',
+                        'viewer_missing', 409,
+                    )
+                _open_tigervnc(viewer, vnc_port, dreg.read_vnc_password(self.state_dir, vm_id))
+                self._emit(name, 'open-vnc', '已启动 TigerVNC 桌面连接')
+                return {'ok': True, 'viewer': 'tigervnc', 'message': '已启动 TigerVNC，正在连接桌面'}
 
             if act == 'copy-vnc-password':
                 if vm_state != 'running':

@@ -19,7 +19,7 @@ First setup uses ordinary networking. After setup, Protected Start restricts out
 2. Download the [v1.7.4 disk image](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.4/Gold-VM-Manager-1.7.4-arm64.dmg), open it, and copy the app to Applications. If the local service is unavailable after upgrading, let any active jobs finish, restart the Mac, and open the new app.
 3. This build is ad-hoc signed and has no Apple notarization. For a local source build, see the [source installation guide](SOURCE_INSTALL.md).
 
-For Debian desktops, Gold VM uses TigerVNC with automatic login when it is installed in Applications or your personal Applications folder. If Screen Sharing reports an incompatibility, run `brew install --cask tigervnc` and open the desktop again.
+Debian desktops require TigerVNC. Install TigerVNC.app in Applications or your personal Applications folder (with Homebrew, run `brew install --cask tigervnc`). Open Desktop signs you in automatically.
 
 ## Download and fill in the YAML (host Mac)
 

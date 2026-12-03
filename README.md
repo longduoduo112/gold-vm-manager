@@ -17,7 +17,7 @@
 2. 下载 [v1.7.4 安装包](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.4/Gold-VM-Manager-1.7.4-arm64.dmg)，打开 DMG，将 App 拷到“应用程序”后打开。升级时若提示本机服务未就绪，请在现有任务结束后重新启动 Mac，再打开新版。
 3. 此版使用本地临时签名，未经 Apple 公证。如需从源码安装，请参阅[源码安装指南](SOURCE_INSTALL.md)。
 
-Debian 桌面优先使用安装在“应用程序”或个人“应用程序”中的 TigerVNC，并自动登录。若系统“屏幕共享”提示不兼容，可运行 `brew install --cask tigervnc`，再点「打开桌面」。
+Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应用程序”或个人“应用程序”（Homebrew 用户可运行 `brew install --cask tigervnc`）。点「打开桌面」即可自动登录。
 
 **打开后的第一屏：**在 Finder 的「前往 → 前往文件夹…」输入 `~/Applications`，双击 **Gold VM 管理器**。在「虚拟机控制台」看 **本机资源 → 可用磁盘**。右上角点 **新建 VM 及预装软件**；不要点旁边的「高级选项 → 仅安装 VM」，后者只生成系统暂存盘，不会发布可用的机器。左侧列表用于选择**已有**机器，不是创建入口。
 
