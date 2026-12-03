@@ -21,8 +21,10 @@
     <aside class="sidebar" aria-label="工作空间导航">
       <a class="brand" href="/" aria-label="Gold VM Manager 首页"><span class="brand-mark" aria-hidden="true">g<span>·</span></span><span>gold<span class="brand-caption">VM MANAGER</span></span></a>
       <div class="workspace-label"><span class="tiny-dot"></span> 独立本地工作空间</div>
-      <div class="nav-label">虚拟机 <span id="vm-total">04</span></div>
-      <nav id="vm-navigation" class="vm-navigation" aria-label="选择虚拟机"></nav>
+      <div class="nav-label">电脑 <span id="debian-total">—</span></div>
+      <nav id="debian-navigation" class="vm-navigation debian-navigation" aria-label="选择电脑"></nav>
+      <div class="nav-label nav-label-secondary">macOS 虚拟机（兼容） <span id="vm-total">—</span></div>
+      <nav id="vm-navigation" class="vm-navigation" aria-label="选择 macOS 虚拟机"></nav>
       <div class="sidebar-note"><span class="local-icon" aria-hidden="true">⌘</span><strong>你的 Mac，你的边界。</strong><p>所有操作仅在本机执行。<br>目录共享由你明确授权。</p></div>
       <button id="project-star" class="project-star" type="button" hidden aria-haspopup="dialog" aria-controls="project-star-dialog"><span aria-hidden="true">☆</span> Star 支持项目</button>
       <div class="sidebar-bottom"><span id="connection-indicator" class="connection-dot"></span><span id="connection-label">正在连接本机</span><button id="connection-settings" class="icon-button" type="button" aria-label="配置访问令牌" title="配置访问令牌">⚙</button></div>
@@ -31,41 +33,44 @@
       <header class="topbar preinstall-toolbar">
         <div class="breadcrumb">工作空间 <span>/</span> 虚拟机控制台</div>
         <div class="topbar-right">
-          <button id="preinstall-new" class="button button-primary" type="button" disabled>新建 VM 及预装软件</button>
-          <details id="create-advanced" class="preinstall-toolbar-more">
-            <summary class="button button-secondary">高级选项</summary>
-            <div class="preinstall-toolbar-panel">
-              <button id="new-vm" class="button button-secondary" type="button" aria-describedby="system-only-note" disabled>仅安装 VM</button>
-              <p id="system-only-note">只把 macOS 安装到暂存盘，不预装软件、不发布或开机。</p>
-            </div>
-          </details>
-          <span class="local-badge">LOCAL ONLY</span><span id="last-sync">等待同步</span><button id="refresh" class="icon-button" type="button" title="立即刷新" aria-label="立即刷新状态">↻</button>
+          <button id="debian-new-top" class="button button-primary" type="button" disabled>新建电脑</button>
+          <div id="debian-topbar-menu" class="debian-topbar-menu"></div>
+          <span class="local-badge">仅本机</span><span id="last-sync">等待同步</span><button id="refresh" class="icon-button" type="button" title="立即刷新" aria-label="立即刷新状态">↻</button>
         </div>
       </header>
-      <section class="page-heading"><div><h1>虚拟机</h1><p>你的本地环境，一目了然。</p></div><div class="heading-badge"><span class="tiny-dot"></span> Gold VM Manager <span id="app-version"></span></div></section>
+      <section class="page-heading"><div><h1>电脑</h1><p>每台都是独立的小电脑，彼此隔开，也和你的 Mac 隔开。</p></div><div class="heading-badge"><span class="tiny-dot"></span> Gold VM Manager <span id="app-version"></span></div></section>
       <section id="connection-banner" class="banner" hidden aria-live="polite"></section>
-      <section class="host-overview" aria-label="本机资源"><div class="host-title"><span class="host-symbol" aria-hidden="true">⌘</span><div><strong>本机资源</strong><span>HOST MACHINE</span></div></div><div class="host-metric"><span>处理器</span><strong id="host-cpu">—</strong></div><div class="host-metric"><span>统一内存</span><strong id="host-memory">—</strong></div><div class="host-metric"><span>可用磁盘</span><strong id="host-disk">—</strong></div><div class="host-summary"><span id="running-count">—</span><small>台虚拟机运行中</small></div></section>
-      <section id="debian-section" class="debian-section debian-featured" aria-label="Debian 13 轻量虚拟机">
-        <div class="debian-hero-head">
-          <div>
-            <div class="debian-hero-kicker">主推主力引擎 · 零 Tart · ~700 MiB 内存 · ~3 GiB 磁盘</div>
-            <h2>Debian 13 轻量虚拟机</h2>
-            <p class="debian-hero-sub">Apple 原生 Virtualization · 每台独立 Mihomo + 防泄漏硬锁 · APFS 毫秒级多开</p>
-          </div>
-          <span class="debian-hero-badge">RECOMMENDED · 2/3 WORKSPACE</span>
-        </div>
+      <section class="host-overview" aria-label="本机资源"><div class="host-title"><span class="host-symbol" aria-hidden="true">⌘</span><div><strong>本机</strong></div></div><div class="host-metric"><span>处理器</span><strong id="host-cpu">—</strong></div><div class="host-metric"><span>内存</span><strong id="host-memory">—</strong></div><div class="host-metric"><span>可用磁盘</span><strong id="host-disk">—</strong></div></section>
+      <section id="debian-section" class="debian-section" aria-labelledby="debian-section-title">
+        <h2 id="debian-section-title" class="debian-visually-hidden">Linux 轻量电脑</h2>
         <div id="debian-engine-bar" class="debian-engine-bar"></div>
         <div id="debian-vm-list" class="debian-vm-list"></div>
       </section>
-      <section class="tart-secondary-section" aria-label="macOS Tart 虚拟机">
-        <div class="section-heading tart-secondary-head"><h2>macOS Tart 虚拟机</h2><span>传统 macOS 兼容引擎（次要区）</span></div>
-        <section id="build-job" class="banner" hidden aria-live="polite"></section>
-        <section id="initialization-job" class="banner" hidden aria-live="polite"></section>
-        <section id="vm-overview" class="vm-overview" aria-label="虚拟机概览"></section>
-        <section id="workspace-detail" class="workspace-detail" aria-label="当前虚拟机"><div class="loading-panel"><span class="loading-ring" aria-hidden="true"></span><h2>正在连接你的工作空间</h2><p>从本机读取真实状态，不预填演示数据。</p></div></section>
-      </section>
+      <details id="tart-group" class="tart-group" open>
+        <summary class="tart-group-summary"><span class="tart-group-title">macOS 虚拟机（兼容）</span><span class="tart-group-meta"><span id="running-count">—</span> 台运行中</span></summary>
+        <section class="tart-secondary-section" aria-label="macOS 虚拟机">
+          <div class="tart-toolbar">
+            <p>完整的 macOS 系统，适合需要 macOS 专有功能的场景；比轻量电脑占用更多内存和磁盘，新建也慢得多。</p>
+            <div class="tart-toolbar-actions">
+              <button id="preinstall-new" class="button button-secondary" type="button" disabled>新建 VM 及预装软件</button>
+              <details id="create-advanced" class="preinstall-toolbar-more">
+                <summary class="button button-secondary">高级选项</summary>
+                <div class="preinstall-toolbar-panel">
+                  <button id="new-vm" class="button button-secondary" type="button" aria-describedby="system-only-note" disabled>仅安装 VM</button>
+                  <p id="system-only-note">只把 macOS 安装到暂存盘，不预装软件、不发布或开机。</p>
+                </div>
+              </details>
+            </div>
+          </div>
+          <section id="build-job" class="banner" hidden aria-live="polite"></section>
+          <section id="initialization-job" class="banner" hidden aria-live="polite"></section>
+          <section id="vm-overview" class="vm-overview" aria-label="macOS 虚拟机概览"></section>
+          <section id="workspace-detail" class="workspace-detail" aria-label="当前 macOS 虚拟机"><div class="loading-panel"><span class="loading-ring" aria-hidden="true"></span><h2>正在连接你的工作空间</h2><p>从本机读取真实状态，不预填演示数据。</p></div></section>
+          <p class="tart-note">macOS 虚拟机的共享目录只在下次冷启动时应用；从暂停恢复不会更新挂载。</p>
+        </section>
+      </details>
       <section class="activity-section"><div class="section-heading"><h2>最近动态</h2><span>由本机服务提供</span></div><div id="activity-list" class="activity-list"><p class="empty-inline">连接后显示操作记录</p></div></section>
-      <footer class="page-footer"><span>GOLD / LOCAL COMPUTING, CONSIDERED.</span><span>共享目录只在下次冷启动时应用；恢复不会更新挂载。</span></footer>
+      <footer class="page-footer"><span>GOLD / LOCAL COMPUTING, CONSIDERED.</span></footer>
     </main>
   </div>
   <dialog id="project-star-dialog" class="modal confirm-modal project-star-dialog" aria-labelledby="project-star-title" aria-describedby="project-star-description">
