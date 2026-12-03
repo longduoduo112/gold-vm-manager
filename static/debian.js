@@ -562,7 +562,11 @@
   // yet (backend vnc_not_ready), the user's clipboard is left alone.
   function handleOpenDesktop(vm) {
     return withBusy(async () => {
-      await act(vm, 'open-vnc');
+      const result = await act(vm, 'open-vnc');
+      if (result?.viewer === 'tigervnc') {
+        showNotice(result.message);
+        return;
+      }
       let copied = false;
       try {
         await act(vm, 'copy-vnc-password');
