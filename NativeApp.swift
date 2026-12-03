@@ -19,6 +19,11 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         main.addItem(item)
         menu.addItem(withTitle: "退出 Gold VM Manager", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.submenu = menu
+        let fileItem = NSMenuItem(title: "文件", action: nil, keyEquivalent: "")
+        let fileMenu = NSMenu(title: "文件")
+        fileMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileItem.submenu = fileMenu
+        main.addItem(fileItem)
         let editItem = NSMenuItem(title: "编辑", action: nil, keyEquivalent: ""), edit = NSMenu(title: "编辑")
         edit.addItem(withTitle: "撤销", action: NSSelectorFromString("undo:"), keyEquivalent: "z")
         let redo = edit.addItem(withTitle: "重做", action: NSSelectorFromString("redo:"), keyEquivalent: "z")

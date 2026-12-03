@@ -16,7 +16,7 @@ HERE=Path(__file__).resolve().parent
 HOME=Path.home()
 STATE=HOME/'Library/Application Support/GoldVMManager'
 PORT=18765
-CONTROLLER_VERSION='1.7.4'
+CONTROLLER_VERSION='1.7.5'
 OPENER=build_opener(ProxyHandler({}))
 
 

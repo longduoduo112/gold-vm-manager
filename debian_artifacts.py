@@ -66,6 +66,7 @@ MIHOMO_LINUX_ARM64 = PinnedArtifact(
 )
 
 ANTHROPIC_APT_GPG_FPR = '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE'
+PINYIN_PACKAGES = ('fcitx5', 'fcitx5-pinyin', 'fcitx5-frontend-gtk3', 'fcitx5-frontend-gtk4')
 HELPER_NAME = 'GoldDebianVM'
 HELPER_SOURCE = 'GoldDebianVM.swift'
 HELPER_ENTITLEMENTS = 'CleanVMInstaller.entitlements.plist'

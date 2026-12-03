@@ -1,8 +1,20 @@
 # Gold VM Manager
 
-在 Apple Silicon Mac 上为 Claude Code 创建一台独立的 macOS 虚拟机。需要处理 Mac 上的项目时，你可以选择要共享的项目目录，默认只读。
+在 Apple Silicon Mac 上，为 Claude Desktop 和 Claude Code 准备一台独立的 Debian 桌面。也可以创建完整的 macOS 虚拟机。每台机器独立配置代理和共享目录，项目目录默认只读。
 
-**[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.4/Gold-VM-Manager-1.7.4-arm64.dmg) · [English](README.en.md)
+**[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg) · [English](README.en.md)
+
+## Debian 桌面快速开始
+
+1. 安装管理器和 TigerVNC。在管理器中准备 Debian 运行环境，再创建一台轻量电脑。
+2. 选择「设置代理节点」导入本地 Clash YAML，经代理启动。虚拟机会从实际出口查询时区并应用到 Debian；也可以选择离线启动。
+3. 点「打开桌面」自动登录。在 Claude Desktop 输入 `nihao`，按空格选出「你好」。按 **Ctrl + 分号** 切换中英文，或在桌面空白处点右键切换。
+
+新版模板预装 Fcitx 5 拼音；已有 Debian 虚拟机在下次经代理启动时自动补装。关闭管理器窗口可按 **⌘W**，要关闭虚拟机请点卡片上的「关机」。
+
+![Debian 虚拟机中的 Claude Desktop，输入框内已输入“你好”](docs/media/debian-pinyin.png)
+
+### macOS 虚拟机操作演示
 
 [![从新建 macOS 虚拟机、安装四个应用和导入 YAML，到用 Claude Code 读取项目文件](docs/media/full-walkthrough.gif)](docs/media/full-walkthrough.gif?raw=true)
 *基于 v1.5.0 的全流程示意，约 1 分 58 秒。画面使用演示数据，Claude 回复为示例。*
@@ -14,7 +26,7 @@
 ## 安装管理器（宿主 Mac）
 
 1. **先核对：**Apple Silicon、macOS **26.6.2**（当前验证版本）、Apple Command Line Tools 或 Xcode、系统 Python 3.9+ 和 Ruby/Psych。1.5.1 版新建磁盘可设 **30–1024 GiB**（整数，默认 50）。选 30 GiB、镜像和虚拟盘在同一卷时，复用镜像需 **42 GiB** 可用空间，下载或重新导入则需 **62 GiB**。30 GiB 盘后续的应用与系统更新空间较紧。旧版 1.5.0 要求最低 50 GiB、至少 82 GiB 可用空间。
-2. 下载 [v1.7.4 安装包](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.4/Gold-VM-Manager-1.7.4-arm64.dmg)，打开 DMG，将 App 拷到“应用程序”后打开。升级时若提示本机服务未就绪，请在现有任务结束后重新启动 Mac，再打开新版。
+2. 下载 [v1.7.5 安装包](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg)，打开 DMG，将 App 拷到“应用程序”后打开。升级时若提示本机服务未就绪，请在现有任务结束后重新启动 Mac，再打开新版。
 3. 此版使用本地临时签名，未经 Apple 公证。如需从源码安装，请参阅[源码安装指南](SOURCE_INSTALL.md)。
 
 Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应用程序”或个人“应用程序”（Homebrew 用户可运行 `brew install --cask tigervnc`）。点「打开桌面」即可自动登录。

@@ -11,7 +11,6 @@ import errno
 import os
 from pathlib import Path
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -538,11 +537,19 @@ class DebianController:
         gv_pid = self._gvproxy_alive(status)
         if gv_pid is None:
             raise DebianControllerError('当前 VM 的 gvproxy 网络进程未就绪，已拒绝连接本地端口', 'vnc_unverified', 409)
+        # Connecting just to check a port opens an incomplete VNC handshake.
+        # Check the listener's owner without sending traffic to the guest.
         try:
-            with socket.create_connection(('127.0.0.1', vnc_port), timeout=1.5):
-                pass
-        except OSError:
-            raise DebianControllerError('桌面 VNC 仍在启动中（通常需 5 秒），请稍后再点打开桌面', 'vnc_not_ready', 409) from None
+            listener = subprocess.run(
+                ['/usr/sbin/lsof', '-nP', '-a', '-p', str(gv_pid),
+                 f'-iTCP@127.0.0.1:{vnc_port}', '-sTCP:LISTEN', '-Fn'],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            listener = None
+        if (listener is None or listener.returncode != 0
+                or f'n127.0.0.1:{vnc_port}' not in listener.stdout.splitlines()):
+            raise DebianControllerError('桌面端口尚未就绪，请稍后再打开桌面', 'vnc_not_ready', 409)
 
     def action(self, name: str, payload: dict) -> dict:
         if type(payload) is not dict or set(payload) - {'action', 'confirm_name', 'network_mode'}:

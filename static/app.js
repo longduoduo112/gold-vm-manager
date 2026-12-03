@@ -14,6 +14,7 @@
   let token = '';
   let state = null;
   let selectedVM = 'gold';
+  let debianSelected = false;
   let connected = false;
   let lastError = '';
   let pollFlight = null;
@@ -177,8 +178,9 @@
     nav.replaceChildren();
     VM_IDS.forEach((id) => {
       const vm = vmById(id);
-      const item = button('', `nav-vm${selectedVM === id ? ' selected' : ''}`, () => selectVM(id), false, `nav-${id}`);
-      item.setAttribute('aria-current', selectedVM === id ? 'true' : 'false');
+      const selected = !debianSelected && selectedVM === id;
+      const item = button('', `nav-vm${selected ? ' selected' : ''}`, () => selectVM(id), false, `nav-${id}`);
+      item.setAttribute('aria-current', selected ? 'true' : 'false');
       item.append(el('span', 'nav-symbol', '▤'), el('span', '', id));
       const dot = el('span', `nav-state ${vm?.state || ''}`);
       dot.setAttribute('aria-hidden', 'true');
@@ -383,7 +385,16 @@
     }
   }
 
-  function selectVM(id) { selectedVM = id; render(); }
+  window.addEventListener('debian-selection', (event) => {
+    debianSelected = event.detail !== null;
+    renderNavigation();
+  });
+
+  function selectVM(id) {
+    selectedVM = id;
+    window.dispatchEvent(new Event('macos-selection'));
+    render();
+  }
 
   async function refresh(userInitiated = false) {
     if (pollFlight) return pollFlight;

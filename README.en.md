@@ -1,8 +1,20 @@
 # Gold VM Manager
 
-Create a dedicated macOS VM for Claude Code on your Apple Silicon Mac. When Claude needs a project from your Mac, choose a project folder to share. Shared project folders are read-only by default.
+Give Claude Desktop and Claude Code their own Debian desktop on an Apple Silicon Mac, or create a full macOS VM. Configure proxy access and shared folders per machine. Project folders are read-only by default.
 
-**[Install Gold VM Manager](#install-the-manager-host-mac)** · [Download for macOS](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.4/Gold-VM-Manager-1.7.4-arm64.dmg) · [简体中文](README.md)
+**[Install Gold VM Manager](#install-the-manager-host-mac)** · [Download for macOS](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg) · [简体中文](README.md)
+
+## Quick start with a Debian desktop
+
+1. Install Gold VM Manager and TigerVNC. Prepare the Debian environment in the manager, then create a lightweight VM.
+2. Import a local Clash YAML profile and start the VM in protected mode. Debian checks the time zone through the proxy and applies it to the guest. You can also start offline.
+3. Click **Open Desktop** to sign in automatically. In Claude Desktop, type `nihao` and press Space to enter 你好. Use **Ctrl + semicolon** or the desktop context menu to switch between Pinyin and English.
+
+New templates include Fcitx 5 Pinyin. Existing Debian VMs install it on their next protected start. **⌘W** closes the manager window. Use **Shut down** on the VM card to shut down the guest.
+
+![Claude Desktop in a Debian VM with 你好 in the input field](docs/media/debian-pinyin.png)
+
+### macOS VM walkthrough
 
 [![Create a macOS VM, install the four apps, import the YAML profile, and read a project file with Claude Code](docs/media/full-walkthrough.gif)](docs/media/full-walkthrough.gif?raw=true)
 *Illustrated walkthrough of v1.5.0 (1 min 58 s, in Chinese). The screens use demo data and show an example Claude response.*
@@ -16,7 +28,7 @@ First setup uses ordinary networking. After setup, Protected Start restricts out
 ## Install the manager (host Mac)
 
 1. **Check first:** Apple Silicon, macOS **26.6.2** (validated version), Apple Command Line Tools or Xcode, system Python 3.9+, and system Ruby with Psych. Version 1.5.1 accepts whole-number disk sizes from **30 to 1024 GiB**, default 50. For a 30 GiB guest on a single host volume, allow **42 GiB** free when reusing the reviewed IPSW cache, or **62 GiB** for a new download or local import. Small disks leave less room for apps and updates. The previous 1.5.0 release has a 50 GiB minimum and an 82 GiB preflight.
-2. Download the [v1.7.4 disk image](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.4/Gold-VM-Manager-1.7.4-arm64.dmg), open it, and copy the app to Applications. If the local service is unavailable after upgrading, let any active jobs finish, restart the Mac, and open the new app.
+2. Download the [v1.7.5 disk image](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg), open it, and copy the app to Applications. If the local service is unavailable after upgrading, let any active jobs finish, restart the Mac, and open the new app.
 3. This build is ad-hoc signed and has no Apple notarization. For a local source build, see the [source installation guide](SOURCE_INSTALL.md).
 
 Debian desktops require TigerVNC. Install TigerVNC.app in Applications or your personal Applications folder (with Homebrew, run `brew install --cask tigervnc`). Open Desktop signs you in automatically.
