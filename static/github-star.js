@@ -6,12 +6,12 @@
 })(typeof window === 'undefined' ? globalThis : window, function () {
   'use strict';
 
-  function mount({ document, api, toast, browser = window, timers = window }) {
+  function mount({ document, api, toast, browser = window, timers = window, autoOpen = false }) {
     const $ = (name) => document.getElementById('project-star' + (name ? '-' + name : ''));
     const button = $(''), dialog = $('dialog');
     if (!button || !dialog) return { refresh() {} };
     let flow = null, timer = null, generation = 0, starting = false, cancelling = false;
-    let completed = false, checking = false, lastCheck = 0;
+    let completed = false, checking = false, lastCheck = 0, autoPrompted = false;
     const messages = {
       denied: '你已取消 GitHub 授权。没有完成 Star，可重新尝试。',
       expired: '授权码已过期，请重新获取授权码。',
@@ -83,7 +83,14 @@
         lastCheck = Date.now();
         // Restoring a local receipt is quiet; only a newly completed Star toasts.
         if (result.status === 'starred') { completed = true; button.hidden = true; }
-        else prompt(result.status === 'pending');
+        else {
+          prompt(result.status === 'pending');
+          if (autoOpen && !autoPrompted && !dialog.open && !document.querySelector?.('dialog[open]')) {
+            autoPrompted = true;
+            dialog.showModal();
+            showState(result, true);
+          }
+        }
       } catch (_) { /* Optional support must never disrupt VM controls. */ }
       finally { checking = false; }
     }

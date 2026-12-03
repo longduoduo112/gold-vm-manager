@@ -1125,7 +1125,7 @@
   $('share-dialog').addEventListener('close', () => { shareContext = null; });
   $('confirm-dialog').addEventListener('close', () => { confirmContext = null; });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-  projectStarUI = window.GoldProjectStar?.mount({ document, api, toast });
+  projectStarUI = window.GoldProjectStar?.mount({ document, api, toast, autoOpen: true });
   render();
   refresh();
   setInterval(() => { if (!document.hidden) refresh(); }, 3000);
