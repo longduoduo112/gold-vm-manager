@@ -93,6 +93,43 @@ export https_proxy="http://127.0.0.1:{GUEST_MIHOMO_PORT}"
 export HTTP_PROXY="$http_proxy"
 export HTTPS_PROXY="$https_proxy"
 export ALL_PROXY="socks5h://127.0.0.1:{GUEST_MIHOMO_PORT}"
+# Older templates acquire the desktop input method through the guest proxy.
+ime_packages=({' '.join(artifacts.PINYIN_PACKAGES)})
+if ! dpkg-query -W -f='${{db:Status-Status}}\\n' "${{ime_packages[@]}}" 2>/dev/null | grep -xc installed | grep -qx "${{#ime_packages[@]}}"; then
+  touch /run/gold-ime-preparing
+  (
+    trap 'rm -f /run/gold-ime-preparing' EXIT
+    export DEBIAN_FRONTEND=noninteractive
+    apt_opts=(-o "Acquire::http::Proxy=$http_proxy" -o "Acquire::https::Proxy=$https_proxy"
+              -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o DPkg::Lock::Timeout=60)
+    apt-get "${{apt_opts[@]}}" update && apt-get "${{apt_opts[@]}}" install -y --no-install-recommends "${{ime_packages[@]}}"
+  ) >/var/log/gold-ime-install.log 2>&1 &
+fi
+# Detect the public exit through the same explicit proxy the desktop uses.
+# Start independently so a slow geolocation service cannot delay VNC.
+(
+  lookup() {{
+    curl --disable --fail --silent --show-error --noproxy '' --proxy "$https_proxy" \\
+      --connect-timeout 5 --max-time 12 --max-filesize 4096 "$1"
+  }}
+  for delay in 0 5 30 120; do
+    sleep "$delay"
+    zone=$(lookup https://ipapi.co/timezone/) || zone=''
+    if ! [[ "$zone" =~ ^[A-Za-z0-9_+/-]+$ ]]; then
+      zone=$(lookup 'https://ipwho.is/?fields=success,timezone.id' | \\
+        python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["timezone"]["id"] if d["success"] else "")') || continue
+    fi
+    [[ "$zone" =~ ^[A-Za-z0-9_+/-]+$ ]] || continue
+    timedatectl list-timezones | grep -Fx -- "$zone" >/dev/null || continue
+    timedatectl set-timezone "$zone" || continue
+    actual=$(timedatectl show --property=Timezone --value)
+    if [[ "$actual" == "$zone" ]]; then
+      echo "gold-vpn-timezone: applied $actual" > /dev/hvc0
+      exit 0
+    fi
+  done
+  echo "gold-vpn-timezone: could not synchronize via proxy" > /dev/hvc0
+) </dev/null >/var/log/gold-vpn-timezone.log 2>&1 &
 cat <<'WRAP' > /usr/local/bin/gold-browser
 #!/usr/bin/env bash
 exec /usr/bin/chromium --no-sandbox --disable-gpu --password-store=basic --no-first-run --no-default-browser-check --proxy-server="http://127.0.0.1:{GUEST_MIHOMO_PORT}" "$@"
@@ -149,6 +186,9 @@ su - golduser -c '
     <item label="打开 Chromium 浏览器">
       <action name="Execute"><command>/usr/local/bin/gold-browser</command></action>
     </item>
+    <item label="切换中英文输入（Ctrl + ;）">
+      <action name="Execute"><command>fcitx5-remote -t</command></action>
+    </item>
     <item label="打开终端 (lxterminal)">
       <action name="Execute"><command>lxterminal</command></action>
     </item>
@@ -156,6 +196,37 @@ su - golduser -c '
 </openbox_menu>
 OBMENU
   export DISPLAY=:1
+  export XMODIFIERS=@im=fcitx GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx
+  export LC_CTYPE=C.UTF-8
+  ime_dir="$HOME/.config/fcitx5"
+  mkdir -p "$ime_dir"
+  if [ ! -e "$ime_dir/profile" ]; then
+    cat > "$ime_dir/profile" <<PROFILE
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=pinyin
+
+[Groups/0/Items/0]
+Name=keyboard-us
+
+[Groups/0/Items/1]
+Name=pinyin
+
+[GroupOrder]
+0=Default
+PROFILE
+  fi
+  if [ ! -e "$ime_dir/config" ]; then
+    cat > "$ime_dir/config" <<CONFIG
+[Behavior]
+ActiveByDefault=True
+
+[Hotkey/TriggerKeys]
+0=Control+space
+1=Control+semicolon
+CONFIG
+  fi
 {proxy_exports}  export BROWSER=/usr/local/bin/gold-browser
   Xtigervnc :1 -SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd" -localhost no -geometry 1440x900 -dpi 96 >/tmp/vnc.log 2>&1 &
   sleep 1.2
@@ -165,6 +236,10 @@ OBMENU
   openbox >/tmp/openbox.log 2>&1 &
   sleep 0.8
   tint2 >/tmp/tint2.log 2>&1 &
+  while [ -e /run/gold-ime-preparing ]; do sleep 1; done
+  if command -v fcitx5 >/dev/null; then
+    fcitx5 -d >/tmp/gold-ime-session.log 2>&1
+  fi
   claude-desktop --no-sandbox --disable-gpu --password-store=basic >/tmp/claude-desk.log 2>&1 &
 ' >/dev/null 2>&1 &
 """

@@ -7,6 +7,7 @@
   let pollError = '';
   let busy = false;
   let navSig = '';
+  let selectedDebian = null;
   let barSig = '';
   let listSig = '';
   const cardSigs = new Map();
@@ -558,28 +559,10 @@
     });
   }
 
-  // Open first, copy the password only once the desktop really opened: if the desktop isn't ready
-  // yet (backend vnc_not_ready), the user's clipboard is left alone.
   function handleOpenDesktop(vm) {
     return withBusy(async () => {
-      await act(vm, 'open-vnc');
-      let copied = false;
-      try {
-        await act(vm, 'copy-vnc-password');
-        copied = true;
-      } catch (_) {
-        copied = false;
-      }
-      showNotice(copied
-        ? '已打开桌面。登录密码已复制，在弹出的窗口里按 ⌘V 粘贴。'
-        : '已打开桌面。密码没能自动复制，可以在「⋯」里点「再次复制登录密码」。');
-    }, vm);
-  }
-
-  function handleCopyPassword(vm) {
-    return withBusy(async () => {
-      await act(vm, 'copy-vnc-password');
-      showNotice('登录密码已复制');
+      const result = await act(vm, 'open-vnc');
+      showNotice(result.message);
     }, vm);
   }
 
@@ -630,7 +613,7 @@
   function openBindVPNModal(vm) {
     const { dialog, form, close } = buildDialogShell(
       `为「${vm.name}」设置代理节点`,
-      '选择节点服务商给你的 Clash 配置文件（.yaml）。只在这台 Mac 上检查和保存。设置后，这台电脑只能经这个节点上网；节点断了就断网，不会改走直连。',
+      '选择 Clash 配置文件（.yaml）。经代理启动时，虚拟机会通过代理查询出口时区（ipapi.co 或 ipwho.is），并自动设置 Debian 系统时区。节点断开时，虚拟机也会断网。',
     );
 
     const path = fieldNode({
@@ -982,7 +965,6 @@
       row.append(btn('关机', 'button button-secondary', () => handleShutdown(latestVM(vm)), { disabled: dis, key: k('shutdown') }));
       row.append(menuFor(vm, [
         shareItem,
-        { label: '再次复制登录密码', onClick: () => handleCopyPassword(latestVM(vm)) },
         forceItem,
       ]));
     } else if (vm.state === 'starting' || vm.state === 'stopping') {
@@ -1130,7 +1112,9 @@
     if (!nav) return;
     nav.replaceChildren();
     for (const vm of vms) {
-      const item = btn('', 'nav-vm', () => revealCard(vm.name), { key: `nav:${JSON.stringify(String(vm.name))}` });
+      const selected = vm.name === selectedDebian;
+      const item = btn('', selected ? 'nav-vm selected' : 'nav-vm', () => revealCard(vm.name), { key: `nav:${JSON.stringify(String(vm.name))}` });
+      item.setAttribute('aria-current', String(selected));
       const dotState = vm.state === 'running' ? 'running' : (vm.state === 'unknown' ? 'error' : (vm.state === 'stopped' ? '' : 'suspended'));
       const dot = el('span', `nav-state ${dotState}`);
       dot.setAttribute('aria-hidden', 'true');
@@ -1140,9 +1124,19 @@
     }
   }
 
+  function selectDebian(name) {
+    if (name === selectedDebian) return;
+    selectedDebian = name;
+    window.dispatchEvent(new CustomEvent('debian-selection', { detail: name }));
+    renderSidebar(lastData?.vms || [], Boolean(lastData));
+  }
+
+  window.addEventListener('macos-selection', () => selectDebian(null));
+
   function revealCard(name) {
     const card = document.getElementById(`debian-card-${slug(name)}`);
     if (!card) return;
+    selectDebian(name);
     const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     card.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'center' });
     card.classList.add('is-highlight');
@@ -1241,6 +1235,7 @@
 
     const token = Boolean(currentToken());
     const vms = Array.isArray(lastData?.vms) ? lastData.vms : [];
+    if (selectedDebian !== null && !vms.some((vm) => vm.name === selectedDebian)) selectDebian(null);
     const f = lastData ? engineFlags() : null;
     const ctx = { token, vms, f };
     syncTopButton();

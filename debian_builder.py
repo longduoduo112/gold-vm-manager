@@ -199,7 +199,7 @@ apt-get update -y
 install_packages --no-install-recommends \\
   ca-certificates curl gnupg dbus-x11 xauth x11-xserver-utils \\
   openbox tint2 lxterminal tigervnc-standalone-server tigervnc-tools \\
-  chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\
+  {' '.join(artifacts.PINYIN_PACKAGES)} chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\
   libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libasound2t64 libgtk-3-0
 
 stage=signing_key

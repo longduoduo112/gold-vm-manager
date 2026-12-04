@@ -11,7 +11,6 @@ import errno
 import os
 from pathlib import Path
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -22,6 +21,42 @@ import debian_artifacts as artifacts
 import debian_registry as dreg
 import managed_registry as registry
 import process_identity
+
+
+def _tigervnc_viewer() -> Path | None:
+    for apps in (Path('/Applications'), Path.home() / 'Applications'):
+        viewer = apps / 'TigerVNC.app/Contents/MacOS/vncviewer'
+        if viewer.is_file() and os.access(viewer, os.X_OK):
+            return viewer
+    return None
+
+
+def _open_tigervnc(viewer: Path, port: int, password: str) -> None:
+    # TigerVNC's PasswordFile format is one obfuscated eight-byte DES block.
+    # Pass it through an anonymous pipe, never a disk file, clipboard or argv.
+    encoder = (
+        "c = OpenSSL::Cipher.new('des-ecb'); c.encrypt; c.padding = 0; "
+        "c.key = ['e84ad660c4721ae0'].pack('H*'); "
+        "STDOUT.binmode.write(c.update(STDIN.binmode.read) + c.final)"
+    )
+    try:
+        block = subprocess.run(
+            ['/usr/bin/ruby', '-ropenssl', '-e', encoder],
+            input=password.encode('ascii')[:8].ljust(8, b'\0'), capture_output=True,
+            timeout=5, check=True,
+        ).stdout
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, 'rb') as reader:
+            with os.fdopen(write_fd, 'wb') as writer:
+                writer.write(block)
+            proc = subprocess.Popen(
+                [str(viewer), '-Shared', '-PasswordFile', '/dev/stdin', f'127.0.0.1::{port}'],
+                stdin=reader, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        threading.Thread(target=proc.wait, daemon=True).start()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DebianControllerError('无法启动 TigerVNC 桌面连接', 'open_vnc_failed', 500) from exc
 
 
 class DebianControllerError(ValueError):
@@ -502,11 +537,19 @@ class DebianController:
         gv_pid = self._gvproxy_alive(status)
         if gv_pid is None:
             raise DebianControllerError('当前 VM 的 gvproxy 网络进程未就绪，已拒绝连接本地端口', 'vnc_unverified', 409)
+        # Connecting just to check a port opens an incomplete VNC handshake.
+        # Check the listener's owner without sending traffic to the guest.
         try:
-            with socket.create_connection(('127.0.0.1', vnc_port), timeout=1.5):
-                pass
-        except OSError:
-            raise DebianControllerError('桌面 VNC 仍在启动中（通常需 5 秒），请稍后再点打开桌面', 'vnc_not_ready', 409) from None
+            listener = subprocess.run(
+                ['/usr/sbin/lsof', '-nP', '-a', '-p', str(gv_pid),
+                 f'-iTCP@127.0.0.1:{vnc_port}', '-sTCP:LISTEN', '-Fn'],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            listener = None
+        if (listener is None or listener.returncode != 0
+                or f'n127.0.0.1:{vnc_port}' not in listener.stdout.splitlines()):
+            raise DebianControllerError('桌面端口尚未就绪，请稍后再打开桌面', 'vnc_not_ready', 409)
 
     def action(self, name: str, payload: dict) -> dict:
         if type(payload) is not dict or set(payload) - {'action', 'confirm_name', 'network_mode'}:
@@ -571,15 +614,17 @@ class DebianController:
                     raise DebianControllerError('请先启动虚拟机再打开桌面窗口', 'wrong_state', 409)
                 vnc_port = int(entry['vnc_port'])
                 self._verify_gvproxy_listening(status, vnc_port)
-                # Never pass VNC password in command-line argv!
-                res = subprocess.run(
-                    ['/usr/bin/open', f'vnc://127.0.0.1:{vnc_port}'],
-                    stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False,
-                )
-                if res.returncode != 0:
-                    raise DebianControllerError('无法拉起 macOS 屏幕共享窗口', 'open_vnc_failed', 500)
-                self._emit(name, 'open-vnc', f'已通过本机回环端口 127.0.0.1:{vnc_port} 打开桌面（不含明文密码参数）')
-                return {'ok': True, 'message': '已打开 macOS 屏幕共享窗口；若提示输入密码，请点「复制 VNC 密码」后粘贴'}
+                if not status.get('vnc_ready'):
+                    raise DebianControllerError('桌面服务仍在启动，请稍后再试', 'vnc_not_ready', 409)
+                viewer = _tigervnc_viewer()
+                if viewer is None:
+                    raise DebianControllerError(
+                        '打开桌面需要 TigerVNC。请安装 TigerVNC.app 到“应用程序”，然后再点「打开桌面」。',
+                        'viewer_missing', 409,
+                    )
+                _open_tigervnc(viewer, vnc_port, dreg.read_vnc_password(self.state_dir, vm_id))
+                self._emit(name, 'open-vnc', '已启动 TigerVNC 桌面连接')
+                return {'ok': True, 'viewer': 'tigervnc', 'message': '已启动 TigerVNC，正在连接桌面'}
 
             if act == 'copy-vnc-password':
                 if vm_state != 'running':
