@@ -559,6 +559,45 @@
     });
   }
 
+  const revealedPasswords = new Map();
+  const revealTimers = new Map();
+
+  function hideRevealedPassword(name) {
+    revealedPasswords.delete(name);
+    const t = revealTimers.get(name);
+    if (t) {
+      clearTimeout(t);
+      revealTimers.delete(name);
+    }
+  }
+
+  function handleTogglePassword(vm) {
+    if (revealedPasswords.has(vm.name)) {
+      hideRevealedPassword(vm.name);
+      render();
+      return;
+    }
+    return withBusy(async () => {
+      const res = await act(vm, 'reveal-vnc-password');
+      if (res && typeof res.password === 'string' && res.password) {
+        hideRevealedPassword(vm.name);
+        revealedPasswords.set(vm.name, res.password);
+        revealTimers.set(vm.name, setTimeout(() => {
+          hideRevealedPassword(vm.name);
+          render();
+        }, 60000));
+        render();
+      }
+    }, vm);
+  }
+
+  function handleCopyPassword(vm) {
+    return withBusy(async () => {
+      await act(vm, 'copy-vnc-password');
+      showNotice('登录密码已复制');
+    }, vm);
+  }
+
   function handleOpenDesktop(vm) {
     return withBusy(async () => {
       const result = await act(vm, 'open-vnc');
@@ -598,6 +637,7 @@
           confirm_name: vm.name,
           acknowledge_erase: true,
         });
+        hideRevealedPassword(vm.name);
         showNotice(`已删除「${vm.name}」`);
         await refresh();
       },
@@ -900,6 +940,23 @@
     return line;
   }
 
+  function passwordLine(vm) {
+    if (vm.state === 'unknown') return null;
+    const shown = revealedPasswords.get(vm.name) || '';
+    const line = el('p', 'debian-card-line debian-password-line');
+    line.append(el('span', 'debian-line-label', '密码'));
+    line.append(el('code', 'debian-password-value', shown || '••••••••'));
+    line.append(btn(shown ? '隐藏' : '显示密码', 'text-button', () => handleTogglePassword(latestVM(vm)), {
+      disabled: busy || Boolean(pollError),
+      key: vk(vm.name, 'pw-toggle'),
+    }));
+    line.append(btn('一键复制', 'text-button', () => handleCopyPassword(latestVM(vm)), {
+      disabled: busy || Boolean(pollError),
+      key: vk(vm.name, 'pw-copy'),
+    }));
+    return line;
+  }
+
   function sharesLine(vm) {
     const shares = Array.isArray(vm.shares) ? vm.shares : [];
     if (!shares.length) return null;
@@ -987,6 +1044,7 @@
       Boolean(vm.vpn_configured), vm.network?.runtime_mode || null,
       shares.map((s) => [s.id || null, s.name, s.path, Boolean(s.read_only), s.enabled !== false, Boolean(s.invalid)]),
       vm.last_error || null,
+      revealedPasswords.get(vm.name) || '',
     ]);
   }
 
@@ -1003,6 +1061,8 @@
 
     card.append(el('p', 'debian-card-facts', `${vm.cpu} 核 · ${vm.memory_gib} GiB 内存 · 已用 ${gib(vm.allocated_mib)}`));
     card.append(networkLine(vm));
+    const pl = passwordLine(vm);
+    if (pl) card.append(pl);
     const sl = sharesLine(vm);
     if (sl) card.append(sl);
 

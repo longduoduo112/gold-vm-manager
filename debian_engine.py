@@ -555,7 +555,7 @@ class DebianController:
         if type(payload) is not dict or set(payload) - {'action', 'confirm_name', 'network_mode'}:
             raise DebianControllerError('操作请求格式错误')
         act = payload.get('action')
-        if act not in ('start', 'shutdown', 'force-stop', 'open-vnc', 'copy-vnc-password'):
+        if act not in ('start', 'shutdown', 'force-stop', 'open-vnc', 'copy-vnc-password', 'reveal-vnc-password'):
             raise DebianControllerError('不支持此 Debian VM 操作')
         if act == 'force-stop' and payload.get('confirm_name') != name:
             raise DebianControllerError('强制停止需要在对话框中确认虚拟机名称', 'confirmation_required', 400)
@@ -627,8 +627,8 @@ class DebianController:
                 return {'ok': True, 'viewer': 'tigervnc', 'message': '已启动 TigerVNC，正在连接桌面'}
 
             if act == 'copy-vnc-password':
-                if vm_state != 'running':
-                    raise DebianControllerError('仅可在虚拟机运行时复制本次桌面密码', 'wrong_state', 409)
+                if vm_state == 'unknown':
+                    raise DebianControllerError('虚拟机状态异常，暂时无法复制桌面密码', 'wrong_state', 409)
                 password = dreg.read_vnc_password(self.state_dir, vm_id)
                 # Deliver directly to macOS clipboard via pbcopy stdin: never in argv, never in HTTP JSON!
                 res = subprocess.run(
@@ -639,6 +639,12 @@ class DebianController:
                 if res.returncode != 0:
                     raise DebianControllerError('无法写入系统剪贴板', 'clipboard_failed', 500)
                 return {'ok': True, 'message': '已将此虚拟机的 VNC 密码复制到剪贴板，在屏幕共享窗口按 ⌘V 粘贴即可'}
+
+            if act == 'reveal-vnc-password':
+                if vm_state == 'unknown':
+                    raise DebianControllerError('虚拟机状态异常，暂时无法查看桌面密码', 'wrong_state', 409)
+                password = dreg.read_vnc_password(self.state_dir, vm_id)
+                return {'ok': True, 'password': password}
 
         raise DebianControllerError('未知操作')
 

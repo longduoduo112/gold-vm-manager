@@ -309,6 +309,11 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
             self.assertEqual(run_mock.call_args.args[0], ['/usr/bin/pbcopy'])
             self.assertEqual(run_mock.call_args.kwargs['input'], pw.encode('utf-8'))
 
+            res_reveal = ctrl.action('vnc-safe', {'action': 'reveal-vnc-password'})
+            self.assertTrue(res_reveal['ok'])
+            self.assertEqual(res_reveal['password'], pw)
+            self.assertNotIn(pw, json.dumps(ctrl.state()))
+
     def test_run_lock_and_corrupt_status_block_delete_and_rebind(self):
         # P0-3 guard: held run.lock or corrupt status.json -> state='unknown', delete/rebind rejected!
         artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)

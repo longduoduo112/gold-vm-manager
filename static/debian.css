@@ -368,6 +368,17 @@
   font-size: 13px;
 }
 
+.debian-password-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--canvas);
+  color: var(--ink);
+  user-select: all;
+}
+
 .debian-share-chips {
   display: inline-flex;
   flex-wrap: wrap;
