@@ -4,6 +4,8 @@ Give Claude Desktop and Claude Code their own Debian desktop on an Apple Silicon
 
 **[Install Gold VM Manager](#install-the-manager-host-mac)** · [Download for macOS](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg) · [简体中文](README.md)
 
+![v1.7.5 in action: open the linux-1 Debian desktop, type nihao in the terminal and press Space to enter 你好](docs/media/debian-desktop-v1.7.5.gif)
+
 ## Quick start with a Debian desktop
 
 1. Install Gold VM Manager and TigerVNC. Prepare the Debian environment in the manager, then create a lightweight VM.
@@ -14,10 +16,7 @@ New templates include Fcitx 5 Pinyin. Existing Debian VMs install it on their ne
 
 ![Claude Desktop in a Debian VM with 你好 in the input field](docs/media/debian-pinyin.png)
 
-### macOS VM walkthrough
-
-[![Create a macOS VM, install the four apps, import the YAML profile, and read a project file with Claude Code](docs/media/full-walkthrough.gif)](docs/media/full-walkthrough.gif?raw=true)
-*Illustrated walkthrough of v1.5.0 (1 min 58 s, in Chinese). The screens use demo data and show an example Claude response.*
+[Watch the earlier macOS VM walkthrough (v1.5.0)](docs/media/full-walkthrough.gif)
 
 First setup uses ordinary networking. After setup, Protected Start restricts outbound traffic to the configured proxy endpoints rather than falling back to a direct connection.
 

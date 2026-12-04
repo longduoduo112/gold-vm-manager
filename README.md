@@ -4,6 +4,8 @@
 
 **[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg) · [English](README.en.md)
 
+![v1.7.5 实机演示：打开 linux-1 的 Debian 桌面，在终端输入 nihao，按空格得到“你好”](docs/media/debian-desktop-v1.7.5.gif)
+
 ## Debian 桌面快速开始
 
 1. 安装管理器和 TigerVNC。在管理器中准备 Debian 运行环境，再创建一台轻量电脑。
@@ -14,10 +16,7 @@
 
 ![Debian 虚拟机中的 Claude Desktop，输入框内已输入“你好”](docs/media/debian-pinyin.png)
 
-### macOS 虚拟机操作演示
-
-[![从新建 macOS 虚拟机、安装四个应用和导入 YAML，到用 Claude Code 读取项目文件](docs/media/full-walkthrough.gif)](docs/media/full-walkthrough.gif?raw=true)
-*基于 v1.5.0 的全流程示意，约 1 分 58 秒。画面使用演示数据，Claude 回复为示例。*
+[查看旧版 macOS 虚拟机操作演示（v1.5.0）](docs/media/full-walkthrough.gif)
 
 首次设置用普通网络；完成设置后，受保护启动只允许客机通过已配置的代理节点出站，不会在代理断开时自动直连。
 
