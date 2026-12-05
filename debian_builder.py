@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 from datetime import datetime, timezone
 import errno
 import fcntl
 import hashlib
 import os
 from pathlib import Path
+import re
 import selectors
 import shutil
 import signal
@@ -43,6 +45,10 @@ MAX_PRESERVED_LOG_BYTES = 1024 * 1024
 _SPARSE_CHUNK_SIZE = 64 * 1024
 _ZERO_CHUNK = b'\x00' * _SPARSE_CHUNK_SIZE
 _MAX_FRAMES_PER_POLL = 64
+_PREFLIGHT_HOSTS = ('deb.debian.org', 'security.debian.org', 'downloads.claude.ai', 'claude.ai')
+_NETWORK_BLOCK_ABORT_SECONDS = 90.0
+_STALL_ABORT_SECONDS = 360.0
+_PROXY_PREFLIGHT_TIMEOUT_SECONDS = 5.0
 
 
 BUILD_STEPS = {
@@ -56,14 +62,110 @@ def _guest_marker(path: Path) -> str:
     # The guest controls this directory. Only read small regular files.
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
+    except OSError:
         return ''
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return ''
         return os.read(fd, 128).decode('ascii', errors='replace').strip()
+    except OSError:
+        return ''
     finally:
         os.close(fd)
+
+
+def _safe_regular_size(path: Path) -> int:
+    try:
+        st = path.lstat()
+    except OSError:
+        return -1
+    return st.st_size if stat.S_ISREG(st.st_mode) else -1
+
+
+def _preflight_proxy_port(proxy_port: int, *, timeout: float = _PROXY_PREFLIGHT_TIMEOUT_SECONDS) -> None:
+    """Verify the host loopback proxy accepts HTTP CONNECT before booting the builder VM."""
+    if type(proxy_port) is not int or not 1024 <= proxy_port <= 65535:
+        raise artifacts.DebianArtifactError('invalid_proxy_port', '下载代理端口必须是 1024 到 65535 之间的整数')
+    sock = None
+    try:
+        sock = socket.create_connection(('127.0.0.1', proxy_port), timeout=timeout)
+        sock.settimeout(timeout)
+        sock.sendall(b'CONNECT deb.debian.org:443 HTTP/1.1\r\nHost: deb.debian.org:443\r\n\r\n')
+        data = b''
+        while b'\r\n' not in data and len(data) < 512:
+            chunk = sock.recv(512 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        first_line = data.split(b'\r\n', 1)[0]
+        if not re.match(rb'^HTTP/1\.[01]\s+200\b', first_line):
+            raise artifacts.DebianArtifactError(
+                'proxy_preflight_failed',
+                f'无法通过本机 HTTP 代理 127.0.0.1:{proxy_port} 连接软件源，请确认代理软件已开启且填写的是 HTTP/混合端口（不是 SOCKS 端口）',
+            )
+    except artifacts.DebianArtifactError:
+        raise
+    except OSError:
+        raise artifacts.DebianArtifactError(
+            'proxy_preflight_failed',
+            f'无法连接本机 HTTP 代理 127.0.0.1:{proxy_port}，请确认代理软件已开启并监听 127.0.0.1:{proxy_port}',
+        ) from None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _preflight_build_network(*, proxy_port: int | None) -> None:
+    """Fail fast before booting VM on invalid proxy port or host Fake-IP DNS without proxy_port."""
+    if proxy_port is not None:
+        _preflight_proxy_port(proxy_port)
+        return
+    for host in _PREFLIGHT_HOSTS:
+        try:
+            infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+        except OSError:
+            continue
+        for info in infos:
+            ip = info[4][0]
+            try:
+                raw = socket.inet_aton(ip)
+            except OSError:
+                continue
+            if not debian_policy._is_public_unicast_ipv4(raw):
+                raise artifacts.DebianArtifactError(
+                    'fake_ip_dns_detected',
+                    '检测到本机代理/TUN 使用了 Fake-IP 或非公网 DNS 解析，未填代理端口时构建虚拟机无法直连；请点击「重新准备」并在「下载时用的本机代理端口」填入代理软件的 HTTP 端口（如 7897 / 7890）后重试',
+                )
+
+
+def _format_build_diagnostics(
+    base_message: str,
+    *,
+    last_step: str,
+    avg_rate_mib: float,
+    packet_stats: dict | None,
+    job_id: str,
+    proxy_port: int | None,
+) -> str:
+    details: list[str] = []
+    if last_step:
+        details.append(f'最后阶段：{last_step}')
+    details.append(f'近期平均接收 {avg_rate_mib:.2f} MiB/s')
+    counters = (packet_stats or {}).get('counters') or {}
+    drops = [
+        f'{k.removeprefix("drop.")}={counters[k]}'
+        for k in ('drop.non_public_ip', 'drop.flow_cache_full', 'drop.tcp_unexpected_syn')
+        if counters.get(k)
+    ]
+    if drops:
+        details.append('策略丢包：' + ', '.join(drops))
+    safe_job = ''.join(c for c in str(job_id)[:24] if c.isalnum() or c in '-_') or 'build'
+    details.append(f'日志：logs/debian-golden-{safe_job}-*')
+    hint = '建议在准备弹窗中填写本机代理软件的 HTTP 端口（如 7897 / 7890）后重试。' if proxy_port is None else '请检查本机代理节点连通性或切换更快节点后重试。'
+    return f'{base_message}（{"；".join(details)}）。{hint}'
 
 
 def _guest_failure(path: Path) -> artifacts.DebianArtifactError:
@@ -353,24 +455,31 @@ def _build_builder_script(*, proxy_port: int | None) -> str:
         )
     return f"""#!/usr/bin/env bash
 set -euo pipefail
+stage=setup
+trap 'rc=$?; set +e; if ((rc)); then echo "$stage $rc" > /mnt/gvm-out/failed.tmp 2>/dev/null && mv /mnt/gvm-out/failed.tmp /mnt/gvm-out/failed 2>/dev/null; sync; poweroff -ff 2>/dev/null || {{ echo 1 > /proc/sys/kernel/sysrq 2>/dev/null; echo o > /proc/sysrq-trigger 2>/dev/null; }}; fi' EXIT
 mkdir -p /mnt/gvm-out
 mount -t virtiofs gvm-out /mnt/gvm-out
 exec > >(tee /mnt/gvm-out/build.log /dev/hvc0) 2>&1
-# Notify the host even when cloud-init leaves the VM running after a failed command.
-stage=setup
-trap 'rc=$?; if ((rc)); then echo "$stage $rc" > /mnt/gvm-out/failed.tmp; mv /mnt/gvm-out/failed.tmp /mnt/gvm-out/failed; poweroff; fi' EXIT
 export DEBIAN_FRONTEND=noninteractive
 {proxy_lines}
+systemctl stop --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
+if [ -f /etc/apt/sources.list.d/debian.sources ]; then
+  sed -i 's/^Types: deb deb-src$/Types: deb/' /etc/apt/sources.list.d/debian.sources
+  sed -i 's/ trixie-backports//g' /etc/apt/sources.list.d/debian.sources
+fi
 cat <<'APTCFG' > /etc/apt/apt.conf.d/80gold-retries
 Acquire::Retries "5";
 Acquire::http::Timeout "30";
+Acquire::https::Timeout "30";
+Acquire::ForceIPv4 "true";
+Acquire::Languages "none";
+DPkg::Lock::Timeout "600";
 APTCFG
 
 install_packages() {{
-  apt-get -o APT::Status-Fd=3 install -y "$@" 3> >(while IFS=: read -r kind pkg pct rest; do
+  apt-get -o APT::Status-Fd=3 install -y "$@" 3> >(set +e; while IFS=: read -r kind pkg pct rest; do
     if [[ $kind == dlstatus || $kind == pmstatus ]]; then
-      echo "$stage $kind $pct" > /mnt/gvm-out/apt.tmp
-      mv /mnt/gvm-out/apt.tmp /mnt/gvm-out/apt
+      echo "$stage $kind $pct" > /mnt/gvm-out/apt.tmp 2>/dev/null && mv /mnt/gvm-out/apt.tmp /mnt/gvm-out/apt 2>/dev/null
     fi
   done)
 }}
@@ -414,7 +523,16 @@ install_packages claude-desktop
 stage=claude_cli
 echo "STEP=claude_cli" > /mnt/gvm-out/step.txt
 id -u golduser >/dev/null 2>&1 || useradd -m -s /bin/bash golduser
-runuser -u golduser -- env http_proxy="${{http_proxy:-}}" https_proxy="${{https_proxy:-}}" HTTP_PROXY="${{HTTP_PROXY:-}}" HTTPS_PROXY="${{HTTPS_PROXY:-}}" no_proxy="${{no_proxy:-}}" NO_PROXY="${{NO_PROXY:-}}" bash -c 'curl -fsSL --connect-timeout 30 --max-time 300 https://claude.ai/install.sh | bash'
+cat <<'CURLRC' > /home/golduser/.curlrc
+connect-timeout = 30
+speed-limit = 10240
+speed-time = 60
+retry = 3
+CURLRC
+chown golduser:golduser /home/golduser/.curlrc
+chmod 0600 /home/golduser/.curlrc
+timeout 900 runuser -u golduser -- env http_proxy="${{http_proxy:-}}" https_proxy="${{https_proxy:-}}" HTTP_PROXY="${{HTTP_PROXY:-}}" HTTPS_PROXY="${{HTTPS_PROXY:-}}" no_proxy="${{no_proxy:-}}" NO_PROXY="${{NO_PROXY:-}}" bash -c 'curl -fsSL --connect-timeout 30 --max-time 300 https://claude.ai/install.sh | bash'
+rm -f /home/golduser/.curlrc
 su - golduser -c 'export PATH="$HOME/.local/bin:$PATH"; command -v claude >/dev/null'
 command -v vncpasswd >/dev/null
 
@@ -431,7 +549,7 @@ update-desktop-database /usr/share/applications 2>/dev/null || true
 
 apt-get clean
 rm -rf /var/lib/apt/lists/*
-cloud-init clean --logs --machine-id
+cloud-init clean --logs --machine-id || rm -rf /var/lib/cloud/instances /var/lib/cloud/instance /var/lib/cloud/sem /var/lib/cloud/data /var/log/cloud-init*
 truncate -s 0 /etc/machine-id
 rm -f /var/lib/dbus/machine-id /var/lib/systemd/random-seed /etc/ssh/ssh_host_*
 rm -rf /home/golduser/.cache /tmp/*
@@ -439,7 +557,17 @@ find /var/log -type f -delete
 sync
 echo "OK" > /mnt/gvm-out/BUILD_OK
 sync
-poweroff
+trap - EXIT
+set +e
+systemctl --no-block poweroff 2>/dev/null || true
+sleep 5
+sync
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+echo s > /proc/sysrq-trigger 2>/dev/null || true
+sleep 1
+echo u > /proc/sysrq-trigger 2>/dev/null || true
+sleep 1
+poweroff -ff 2>/dev/null || echo o > /proc/sysrq-trigger 2>/dev/null || poweroff
 """
 
 
@@ -524,16 +652,28 @@ def build_golden_template(
         _cleanup_stale_builder_dirs(work_base)
         _check_cancelled()
 
-        report('preparing_tools', 5, '正在编译并签名原生虚拟化引擎 GoldDebianVM')
+        report('preparing_tools', 5, '正在检查网络环境并编译签名原生虚拟化引擎 GoldDebianVM')
+        _preflight_build_network(proxy_port=proxy_port)
+        _check_cancelled()
         helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
         _check_cancelled()
 
         report('preparing_tools', 12, '正在校验并准备 Red Hat 公证版 gvproxy 网络后端')
-        gvproxy_bin = artifacts.ensure_debian_gvproxy(state_dir, allow_download=True)
+        gvproxy_bin = artifacts.ensure_debian_gvproxy(
+            state_dir,
+            allow_download=True,
+            proxy_port=proxy_port,
+            cancel_check=is_cancelled,
+        )
         _check_cancelled()
 
         report('preparing_tools', 20, '正在下载并校验官方 Linux ARM64 Mihomo 核心')
-        artifacts.ensure_mihomo_linux(state_dir, allow_download=True, proxy_port=proxy_port)
+        artifacts.ensure_mihomo_linux(
+            state_dir,
+            allow_download=True,
+            proxy_port=proxy_port,
+            cancel_check=is_cancelled,
+        )
         _check_cancelled()
 
         report('downloading_debian', 26, '正在获取并校验官方 Debian 13 ARM64 镜像')
@@ -628,11 +768,18 @@ def build_golden_template(
                     if build_timeout_seconds is not None
                     else _build_timeout_seconds()
                 )
-                t_end = time.monotonic() + timeout_secs
+                t_start = time.monotonic()
+                t_end = t_start + timeout_secs
                 last_step = ''
-                last_poll = time.monotonic() - 2
+                last_poll = t_start - 2
                 received = 0
+                total_received = 0
+                rate_window: deque[tuple[float, int]] = deque()
+                last_activity_at = t_start
+                last_progress_sig = ('', '', -1)
+                blocked_since: float | None = None
                 failure_path = gvm_out / 'failed'
+                build_log_path = gvm_out / 'build.log'
                 while child.poll() is None and time.monotonic() < t_end and not cancel_requested:
                     if backend.poll() is not None:
                         raise artifacts.DebianArtifactError('gvproxy_exited', '构建网络后端 gvproxy 异常退出')
@@ -642,11 +789,19 @@ def build_golden_template(
                         if failure_path.exists():
                             raise _guest_failure(failure_path)
                         cur = _guest_marker(step_file)
+                        apt_raw = _guest_marker(gvm_out / 'apt')
+                        log_size = _safe_regular_size(build_log_path)
+                        progress_sig = (cur, apt_raw, log_size)
+                        if received >= 4096 or progress_sig != last_progress_sig:
+                            last_activity_at = now
+                            last_progress_sig = progress_sig
+                        rate_window.append((now, received))
+                        while rate_window and now - rate_window[0][0] > 60.0:
+                            rate_window.popleft()
                         if cur in BUILD_STEPS:
                             pct, message = BUILD_STEPS[cur]
-                            apt_file = gvm_out / 'apt'
-                            if apt_file.is_file():
-                                fields = _guest_marker(apt_file).split()
+                            if apt_raw:
+                                fields = apt_raw.split()
                                 if len(fields) == 3 and fields[0] == cur.removeprefix('STEP='):
                                     try:
                                         percent = float(fields[2])
@@ -660,6 +815,39 @@ def build_golden_template(
                             if message != last_step:
                                 report('installing_desktop_claude', pct, message)
                                 last_step = message
+                        snap = build_policy.snapshot()
+                        counters = snap.get('counters') or {}
+                        if proxy_port is None and counters.get('drop.non_public_ip', 0) >= 5 and total_received < 16384:
+                            if blocked_since is None:
+                                blocked_since = now
+                            elif now - blocked_since >= _NETWORK_BLOCK_ABORT_SECONDS:
+                                avg_rate = sum(b for _, b in rate_window) / max(1.0, min(60.0, now - t_start)) / 1048576
+                                raise artifacts.DebianArtifactError(
+                                    'fake_ip_dns_detected',
+                                    _format_build_diagnostics(
+                                        '构建虚拟机出站被策略拦截（疑似本机代理 Fake-IP 或非公网 DNS 解析）',
+                                        last_step=last_step,
+                                        avg_rate_mib=avg_rate,
+                                        packet_stats=snap,
+                                        job_id=job_id,
+                                        proxy_port=proxy_port,
+                                    ),
+                                )
+                        else:
+                            blocked_since = None
+                        if now - last_activity_at >= _STALL_ABORT_SECONDS:
+                            avg_rate = sum(b for _, b in rate_window) / max(1.0, min(60.0, now - t_start)) / 1048576
+                            raise artifacts.DebianArtifactError(
+                                'golden_build_stalled',
+                                _format_build_diagnostics(
+                                    'Debian 13 母镜像构建长时间无进展，已提前中止且未发布不完整磁盘',
+                                    last_step=last_step,
+                                    avg_rate_mib=avg_rate,
+                                    packet_stats=snap,
+                                    job_id=job_id,
+                                    proxy_port=proxy_port,
+                                ),
+                            )
                         received = 0
                         last_poll = now
                     for key, _ in sel.select(timeout=0.05):
@@ -682,6 +870,7 @@ def build_golden_template(
                                 sent = target.send(data)
                                 if key.data == 'from_gv':
                                     received += sent
+                                    total_received += sent
                             except OSError as exc:
                                 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
                                     pass
@@ -693,8 +882,27 @@ def build_golden_template(
                 # Require BOTH clean guest poweroff (returncode == 0) AND post-sync BUILD_OK!
                 if child.poll() is None:
                     child.terminate()
-                    child.wait(timeout=15)
-                    raise artifacts.DebianArtifactError('golden_build_timeout', 'Debian 13 母镜像构建超时，未发布不完整磁盘')
+                    try:
+                        child.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        try:
+                            child.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    now = time.monotonic()
+                    avg_rate = sum(b for _, b in rate_window) / max(1.0, min(60.0, now - t_start)) / 1048576
+                    raise artifacts.DebianArtifactError(
+                        'golden_build_timeout',
+                        _format_build_diagnostics(
+                            'Debian 13 母镜像构建超时，未发布不完整磁盘',
+                            last_step=last_step,
+                            avg_rate_mib=avg_rate,
+                            packet_stats=build_policy.snapshot(),
+                            job_id=job_id,
+                            proxy_port=proxy_port,
+                        ),
+                    )
                 if failure_path.exists():
                     raise _guest_failure(failure_path)
                 if child.returncode != 0 or not (gvm_out / 'BUILD_OK').is_file():
@@ -737,8 +945,10 @@ def build_golden_template(
                 shutil.rmtree(sock_dir, ignore_errors=True)
             shutil.rmtree(work, ignore_errors=True)
     except Exception as exc:
+        err_code = getattr(exc, 'code', type(exc).__name__)
         msg = str(exc) if isinstance(exc, artifacts.DebianArtifactError) else f'母镜像构建失败：{type(exc).__name__}'
-        report('failed', 0, msg, error=getattr(exc, 'code', type(exc).__name__))
+        terminal_phase = 'cancelled' if err_code == 'golden_build_cancelled' else 'failed'
+        report(terminal_phase, 0, msg, error=err_code)
         raise
     finally:
         if build_lock_fd is not None:

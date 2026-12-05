@@ -41,7 +41,35 @@
     mihomo_missing: '运行环境缺少代理组件。点「高级 → 检查运行环境」修复后再试。',
     unknown_state: '这台电脑状态异常，已暂时锁定。请复制错误信息发给开发者。',
     orphaned_state: '这台电脑存在残留进程，请先点击「强制停止残留进程」清理。',
+    fake_ip_dns_detected: '本机代理/TUN 开启了 Fake-IP。请点「重新准备」，填入代理软件的 HTTP 端口（如 7897 / 7890）后再开始。',
+    proxy_preflight_failed: '本机代理端口测试未通过。请确认代理软件已启动，且填的是 HTTP/混合端口（不是 SOCKS 端口）。',
+    golden_build_timeout: '下载或安装耗时超过上限。请点「重新准备」，填写本机代理软件的 HTTP 端口（如 7897 / 7890）或切换更快节点后重试。',
+    golden_build_stalled: '准备过程长时间无网络或安装进展。请点「重新准备」，检查代理端口与节点连通性后重试。',
   };
+
+  const BUILD_PROXY_STORAGE_KEY = 'gold-debian-build-proxy-port';
+
+  function savedBuildProxyPort() {
+    try {
+      const raw = window.localStorage?.getItem(BUILD_PROXY_STORAGE_KEY) || '';
+      const num = Number(raw);
+      return Number.isInteger(num) && num >= 1024 && num <= 65535 ? String(num) : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function saveBuildProxyPort(port) {
+    try {
+      if (Number.isInteger(port) && port >= 1024 && port <= 65535) {
+        window.localStorage?.setItem(BUILD_PROXY_STORAGE_KEY, String(port));
+      } else {
+        window.localStorage?.removeItem(BUILD_PROXY_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage failures in restricted webviews.
+    }
+  }
 
   // Same translations as preinstall.js (not exported there).
   const WARNINGS = {
@@ -354,11 +382,16 @@
 
   function handlePrepareTools() {
     return withBusy(async () => {
-      await req('/api/debian/golden/prepare', 'POST', {
+      const body = {
         mode: 'ensure-tools',
         download_mihomo: true,
         download_gvproxy: true,
-      }, { timeoutMs: 180000 });
+      };
+      const savedPort = Number(savedBuildProxyPort());
+      if (Number.isInteger(savedPort) && savedPort >= 1024 && savedPort <= 65535) {
+        body.proxy_port = savedPort;
+      }
+      await req('/api/debian/golden/prepare', 'POST', body, { timeoutMs: 180000 });
       showNotice('运行环境检查完成');
     });
   }
@@ -370,14 +403,21 @@
       description: rebuild
         ? '重新下载并安装一遍系统模板，通常几分钟，取决于网速。'
         : '第一次使用要下载并安装 Debian 系统、桌面、Chromium 浏览器和 Claude，通常几分钟，取决于网速。准备好以后，新建一台电脑只要几秒。',
+      fields: [
+        { name: 'proxy_port', label: '下载时用的本机代理端口（可选，国内或开了 Clash/Surge 时推荐填写）', type: 'number', value: savedBuildProxyPort(), min: 1024, max: 65535, required: false, placeholder: '例如 7897 或 7890', hint: '填写你 Mac 上代理软件的 HTTP/混合端口（不要填 SOCKS 端口）。只在准备时用，不影响电脑运行时的网络。' },
+      ],
       advanced: [
         { name: 'disk_gib', label: '系统模板磁盘容量（GiB）', type: 'number', value: 16, min: 12, max: 64, hint: '默认 16。实际只占用写进去的部分（通常 3–4 GiB）。' },
-        { name: 'proxy_port', label: '下载时用的本机代理端口（可选）', type: 'number', value: '', min: 1024, max: 65535, required: false, placeholder: '例如 7897', hint: '下载很慢或失败时，填你 Mac 上代理软件的端口。只在准备时用，不影响电脑运行时的网络。' },
       ],
       submitLabel: '开始准备',
       onSubmit: async (v) => {
         const body = { disk_gib: v.disk_gib || 16 };
-        if (v.proxy_port !== null && !Number.isNaN(v.proxy_port)) body.proxy_port = v.proxy_port;
+        if (v.proxy_port !== null && !Number.isNaN(v.proxy_port)) {
+          body.proxy_port = v.proxy_port;
+          saveBuildProxyPort(v.proxy_port);
+        } else {
+          saveBuildProxyPort(null);
+        }
         await req('/api/debian/golden/build', 'POST', body, { timeoutMs: 60000 });
         showNotice('已开始准备运行环境，进度会显示在页面上');
         await refresh(true);
@@ -1261,6 +1301,10 @@
       s1.body.append(buildProgress(f, ''));
     } else if (failed) {
       s1.body.append(el('p', 'debian-step-error', `上次准备${phaseLabel(f.build.phase, '未完成')}：${f.build.message || f.build.error || '原因未知'}`));
+      const hint = f.build.phase !== 'cancelled' && typeof f.build.error === 'string' && Object.hasOwn(ERROR_HINTS, f.build.error)
+        ? ERROR_HINTS[f.build.error]
+        : '';
+      if (hint) s1.body.append(el('p', 'debian-step-progress-label', `建议：${hint}`));
       s1.body.append(btn('重新准备', 'button button-primary', handleBuildGolden, { disabled: busy || Boolean(pollError), key: 'setup:build' }));
     } else {
       s1.body.append(btn('开始准备', 'button button-primary', handleBuildGolden, { disabled: busy || Boolean(pollError), key: 'setup:build' }));

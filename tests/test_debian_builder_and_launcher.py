@@ -313,7 +313,7 @@ class DebianBuilderFixesTests(unittest.TestCase):
         self.assertIn('find /var/log -type f -delete', script)
         self.assertNotIn('rm -rf /var/log/*', script)
         # Ensure identity reset happens before final poweroff
-        self.assertLess(script.index('truncate -s 0 /etc/machine-id'), script.rindex('\npoweroff'))
+        self.assertLess(script.index('truncate -s 0 /etc/machine-id'), script.rindex('poweroff'))
 
         # M-6 checks: proxy env forwarded via runuser, not stripped by su -
         expected_runuser = (
@@ -441,6 +441,132 @@ class DebianBuilderFixesTests(unittest.TestCase):
         self.assertNotIn('约 4 分钟', src)
         self.assertIn('timeout=60', src)
         self.assertIn('DebianBuildPacketPolicy', src)
+
+    def test_build_policy_still_drops_fake_ip_198_18_range_and_tun_gateway(self):
+        policy = debian_policy.DebianBuildPacketPolicy(proxy_port=None)
+        for target_ip in ('198.18.0.1', '198.18.5.45', '198.19.255.254'):
+            syn = _tcp_frame(policy.guest_mac, policy.gateway_mac, '192.168.127.2', target_ip, 41234, 443, flags=packet_policy.SYN)
+            self.assertFalse(policy.allow_outbound(syn), target_ip)
+        self.assertEqual(policy.snapshot()['counters']['drop.non_public_ip'], 3)
+
+    def test_fake_ip_preflight_detects_non_public_ipv4_without_proxy_port(self):
+        fake_res = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('198.18.5.45', 443))]
+        with patch.object(debian_builder.socket, 'getaddrinfo', return_value=fake_res):
+            with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                debian_builder._preflight_build_network(proxy_port=None)
+            self.assertEqual(ctx.exception.code, 'fake_ip_dns_detected')
+
+        public_res = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('151.101.2.132', 443))]
+        with patch.object(debian_builder.socket, 'getaddrinfo', return_value=public_res):
+            debian_builder._preflight_build_network(proxy_port=None)
+
+    def test_proxy_preflight_validates_http_connect_200(self):
+        class _FakeSock:
+            def __init__(self, reply: bytes):
+                self.reply = reply
+                self.sent = b''
+            def settimeout(self, _t): pass
+            def sendall(self, data): self.sent += data
+            def recv(self, _n):
+                out, self.reply = self.reply, b''
+                return out
+            def close(self): pass
+
+        ok_sock = _FakeSock(b'HTTP/1.1 200 Connection established\r\n\r\n')
+        with patch.object(debian_builder.socket, 'create_connection', return_value=ok_sock):
+            debian_builder._preflight_proxy_port(7897)
+        self.assertIn(b'CONNECT deb.debian.org:443 HTTP/1.1', ok_sock.sent)
+
+        bad_sock = _FakeSock(b'HTTP/1.1 407 Proxy Authentication Required\r\n\r\n')
+        with patch.object(debian_builder.socket, 'create_connection', return_value=bad_sock):
+            with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                debian_builder._preflight_proxy_port(7897)
+            self.assertEqual(ctx.exception.code, 'proxy_preflight_failed')
+
+        with patch.object(debian_builder.socket, 'create_connection', side_effect=ConnectionRefusedError()):
+            with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                debian_builder._preflight_proxy_port(7897)
+            self.assertEqual(ctx.exception.code, 'proxy_preflight_failed')
+
+    def test_guest_marker_returns_empty_on_symlink_eloop(self):
+        target = self.root / 'real.txt'
+        target.write_text('STEP=gui_deps', encoding='utf-8')
+        link = self.root / 'step.txt'
+        link.symlink_to(target)
+        self.assertEqual(debian_builder._guest_marker(link), '')
+        self.assertEqual(debian_builder._safe_regular_size(link), -1)
+        self.assertEqual(debian_builder._safe_regular_size(target), len('STEP=gui_deps'))
+
+    def test_builder_script_hardening_trap_curlrc_apt_and_timeout(self):
+        script = debian_builder._build_builder_script(proxy_port=7897)
+        self.assertIn('set +e;', script)
+        self.assertIn('poweroff -ff', script)
+        self.assertIn('systemctl --no-block poweroff', script)
+        self.assertIn('echo u > /proc/sysrq-trigger', script)
+        self.assertIn('Acquire::https::Timeout "30";', script)
+        self.assertIn('Acquire::ForceIPv4 "true";', script)
+        self.assertIn('Acquire::Languages "none";', script)
+        self.assertIn('DPkg::Lock::Timeout "600";', script)
+        self.assertIn('systemctl stop --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service', script)
+        self.assertIn("sed -i 's/^Types: deb deb-src$/Types: deb/' /etc/apt/sources.list.d/debian.sources", script)
+        self.assertIn('/home/golduser/.curlrc', script)
+        self.assertIn('speed-limit = 10240', script)
+        self.assertIn('speed-time = 60', script)
+        self.assertIn('timeout 900 runuser -u golduser', script)
+        self.assertIn('rm -f /home/golduser/.curlrc', script)
+
+    def test_format_build_diagnostics_includes_context_and_proxy_hint(self):
+        msg = debian_builder._format_build_diagnostics(
+            'Debian 13 母镜像构建超时，未发布不完整磁盘',
+            last_step='正在准备桌面和 Chromium · 软件包下载 12.3%',
+            avg_rate_mib=0.05,
+            packet_stats={'counters': {'drop.non_public_ip': 21}},
+            job_id='abcdef1234567890',
+            proxy_port=None,
+        )
+        self.assertIn('最后阶段：正在准备桌面和 Chromium · 软件包下载 12.3%', msg)
+        self.assertIn('0.05 MiB/s', msg)
+        self.assertIn('non_public_ip=21', msg)
+        self.assertIn('logs/debian-golden-abcdef1234567890-*', msg)
+        self.assertIn('HTTP 端口', msg)
+
+    def test_ensure_debian_gvproxy_forwards_loopback_proxy_and_cancel_check(self):
+        cancel_fn = lambda: False
+        fake_pkg = object()
+        fake_bin = self.root / 'gvproxy-src'
+        fake_bin.write_bytes(b'gvproxy')
+        fake_receipt = type('R', (), {'executable_path': str(fake_bin)})()
+        with patch.object(artifacts, 'locate_gvproxy', return_value=None), \
+                patch.object(artifacts.host_artifacts, 'acquire', return_value=fake_pkg) as mock_acq, \
+                patch.object(artifacts.host_tools, 'ensure_gvproxy', return_value=fake_receipt), \
+                patch.object(artifacts.host_tools, 'verify_gvproxy'), \
+                patch.object(artifacts.quarantine_policy, 'read', side_effect=artifacts.quarantine_policy.QuarantineError('none')):
+            out = artifacts.ensure_debian_gvproxy(
+                self.state_dir,
+                allow_download=True,
+                proxy_port=7897,
+                cancel_check=cancel_fn,
+                deadline_seconds=900.0,
+            )
+        self.assertTrue(out.is_file())
+        mock_acq.assert_called_once_with(
+            'podman-installer',
+            self.state_dir / 'host-materials',
+            loopback_proxy='http://127.0.0.1:7897',
+            cancelled=cancel_fn,
+            deadline_seconds=900.0,
+        )
+
+    def test_ensure_mihomo_linux_honors_cancel_check(self):
+        class _FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, _n): return b'x' * 4096
+
+        with patch.object(artifacts, 'pinned_urlopen', return_value=_FakeResp()):
+            with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                artifacts.ensure_mihomo_linux(self.state_dir, allow_download=True, cancel_check=lambda: True)
+            self.assertEqual(ctx.exception.code, 'golden_build_cancelled')
 
 
 class DebianLauncherFixesTests(unittest.TestCase):

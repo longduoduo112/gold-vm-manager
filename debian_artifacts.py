@@ -356,7 +356,14 @@ def locate_gvproxy(state_dir: Path, *, full_verify: bool = False, require_execut
     return None
 
 
-def ensure_debian_gvproxy(state_dir: Path, *, allow_download: bool = False) -> Path:
+def ensure_debian_gvproxy(
+    state_dir: Path,
+    *,
+    allow_download: bool = False,
+    proxy_port: int | None = None,
+    cancel_check=None,
+    deadline_seconds: float = 1800.0,
+) -> Path:
     """Ensure a Red Hat verified, owner-executable gvproxy copy exists in debian/bin/gvproxy."""
     state_dir = Path(state_dir)
     bin_dir = debian_root(state_dir) / 'bin'
@@ -373,11 +380,22 @@ def ensure_debian_gvproxy(state_dir: Path, *, allow_download: bool = False) -> P
     if source is None:
         if not allow_download:
             raise DebianArtifactError('gvproxy_missing', '缺少经过 Red Hat 签名与公证核验的 gvproxy 后端')
+        if proxy_port is not None and (type(proxy_port) is not int or not 1024 <= proxy_port <= 65535):
+            raise DebianArtifactError('invalid_proxy_port', '下载代理端口必须在 1024..65535 之间')
+        loopback_proxy = f'http://127.0.0.1:{proxy_port}' if proxy_port is not None else None
         try:
-            package = host_artifacts.acquire('podman-installer', state_dir / 'host-materials')
+            package = host_artifacts.acquire(
+                'podman-installer',
+                state_dir / 'host-materials',
+                loopback_proxy=loopback_proxy,
+                cancelled=cancel_check,
+                deadline_seconds=deadline_seconds,
+            )
             receipt = host_tools.ensure_gvproxy(state_dir / 'tools', artifact_receipt=package)
             source = Path(receipt.executable_path)
         except (host_artifacts.ArtifactError, host_tools.HostToolError) as exc:
+            if getattr(exc, 'code', None) == 'cancelled':
+                raise DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消') from None
             raise DebianArtifactError('gvproxy_acquire_failed', f'无法获取或验签官方 gvproxy（{exc.code}）') from None
 
     # Copy verified bytes into private debian/bin/gvproxy (preserving quarantine if present).
@@ -425,6 +443,7 @@ def ensure_mihomo_linux(
     allow_download: bool = False,
     staged_gz: Path | None = None,
     proxy_port: int | None = None,
+    cancel_check=None,
 ) -> Path:
     """Verify and unpack the pinned official Mihomo Linux ARM64 binary."""
     cdir = cache_dir(state_dir)
@@ -464,6 +483,8 @@ def ensure_mihomo_linux(
                 h = hashlib.sha256()
                 total = 0
                 while True:
+                    if callable(cancel_check) and cancel_check():
+                        raise DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
                     chunk = resp.read(256 * 1024)
                     if not chunk:
                         break

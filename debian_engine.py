@@ -516,6 +516,9 @@ class DebianController:
                 'PYTHONNOUSERSITE': '1',
                 'PYTHONDONTWRITEBYTECODE': '1',
             }
+            timeout_override = os.environ.get('GOLD_DEBIAN_BUILD_TIMEOUT_SECONDS', '').strip()
+            if timeout_override.isdigit() and 1 <= len(timeout_override) <= 5:
+                env['GOLD_DEBIAN_BUILD_TIMEOUT_SECONDS'] = timeout_override
 
             # Prepare log file BEFORE writing queued record and spawning worker.
             now_iso = _now_iso()
@@ -660,7 +663,11 @@ class DebianController:
             try:
                 try:
                     artifacts.ensure_helper_binary(self.source_dir, artifacts.debian_root(self.state_dir) / 'bin')
-                    artifacts.ensure_debian_gvproxy(self.state_dir, allow_download=allow_dl_gvproxy)
+                    artifacts.ensure_debian_gvproxy(
+                        self.state_dir,
+                        allow_download=allow_dl_gvproxy,
+                        proxy_port=proxy_port,
+                    )
                     if allow_dl_mihomo or staged is not None:
                         artifacts.ensure_mihomo_linux(
                             self.state_dir,
