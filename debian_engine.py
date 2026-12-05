@@ -459,7 +459,7 @@ class DebianController:
         }
 
     def start_golden_build(self, payload: dict) -> dict:
-        allowed = {'disk_gib', 'proxy_port', 'staged_tar'}
+        allowed = {'disk_gib', 'proxy_port', 'staged_tar', 'mirror'}
         if type(payload) is not dict or set(payload) - allowed:
             raise DebianControllerError('构建母镜像请求格式错误')
         disk_gib = payload.get('disk_gib', 16)
@@ -468,6 +468,10 @@ class DebianController:
         proxy_port = payload.get('proxy_port')
         if proxy_port is not None and (type(proxy_port) is not int or not 1024 <= proxy_port <= 65535):
             raise DebianControllerError('本机回环代理端口必须是 1024 到 65535 之间的整数')
+        try:
+            mirror = artifacts.validate_debian_mirror(payload.get('mirror'))
+        except artifacts.DebianArtifactError as exc:
+            raise DebianControllerError(str(exc), exc.code, 400) from None
         staged_tar = payload.get('staged_tar')
         if staged_tar is not None:
             if type(staged_tar) is not str:
@@ -506,6 +510,8 @@ class DebianController:
             ]
             if proxy_port is not None:
                 argv.extend(['--proxy-port', str(proxy_port)])
+            if mirror != 'official':
+                argv.extend(['--mirror', mirror])
             if staged_tar is not None:
                 argv.extend(['--debian-tar-xz', staged_tar])
 

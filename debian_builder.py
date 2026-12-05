@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 import errno
 import fcntl
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import re
@@ -32,6 +33,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.parse
 
 import debian_artifacts as artifacts
 import debian_policy
@@ -49,6 +51,18 @@ _PREFLIGHT_HOSTS = ('deb.debian.org', 'security.debian.org', 'downloads.claude.a
 _NETWORK_BLOCK_ABORT_SECONDS = 90.0
 _STALL_ABORT_SECONDS = 360.0
 _PROXY_PREFLIGHT_TIMEOUT_SECONDS = 5.0
+_MIRROR_CONNECT_TIMEOUT_SECONDS = 30
+_OFFICIAL_CONNECT_TIMEOUT_SECONDS = 60
+_MIRROR_MIN_RATE_BYTES = 256 * 1024
+_MIRROR_SLOW_WINDOW_SECONDS = 60.0
+_FALLBACK_ARTIFACT_ERROR_CODES = frozenset({
+    'disallowed_redirect',
+    'debian_size_exceeded',
+    'debian_digest_mismatch',
+    'debian_short_read',
+    'debian_mirror_slow',
+    'debian_bad_response',
+})
 
 
 BUILD_STEPS = {
@@ -118,12 +132,47 @@ def _preflight_proxy_port(proxy_port: int, *, timeout: float = _PROXY_PREFLIGHT_
                 pass
 
 
-def _preflight_build_network(*, proxy_port: int | None) -> None:
-    """Fail fast before booting VM on invalid proxy port or host Fake-IP DNS without proxy_port."""
+def _host_resolves_public_ipv4(host: str, *, timeout: float = 5.0) -> bool:
+    """Return True iff host resolves >=1 IPv4 A record and all are public unicast within timeout."""
+    result: dict[str, object] = {'ok': False}
+
+    def _lookup() -> None:
+        try:
+            infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+            ips = {info[4][0] for info in infos}
+            if not ips:
+                return
+            for ip in ips:
+                if not debian_policy._is_public_unicast_ipv4(socket.inet_aton(ip)):
+                    return
+            result['ok'] = True
+        except OSError:
+            return
+
+    t = threading.Thread(target=_lookup, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    return bool(result['ok'])
+
+
+def _preflight_build_network(*, proxy_port: int | None, mirror: str = 'official') -> bool:
+    """Fail fast before booting VM on invalid proxy port or host Fake-IP DNS without proxy_port.
+
+    Returns a best-effort host hint indicating whether the selected non-official APT mirror
+    currently resolves to public IPv4 (guest still re-verifies with getent ahostsv4).
+    """
+    mirror_key = artifacts.validate_debian_mirror(mirror)
     if proxy_port is not None:
         _preflight_proxy_port(proxy_port)
-        return
-    for host in _PREFLIGHT_HOSTS:
+        if mirror_key != 'official':
+            return _host_resolves_public_ipv4(artifacts.DEBIAN_MIRRORS[mirror_key].apt_host)
+        return False
+    hosts = list(_PREFLIGHT_HOSTS)
+    if mirror_key != 'official':
+        mirror_host = artifacts.DEBIAN_MIRRORS[mirror_key].apt_host
+        if mirror_host not in hosts:
+            hosts.append(mirror_host)
+    for host in hosts:
         try:
             infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
         except OSError:
@@ -139,6 +188,7 @@ def _preflight_build_network(*, proxy_port: int | None) -> None:
                     'fake_ip_dns_detected',
                     '检测到本机代理/TUN 使用了 Fake-IP 或非公网 DNS 解析，未填代理端口时构建虚拟机无法直连；请点击「重新准备」并在「下载时用的本机代理端口」填入代理软件的 HTTP 端口（如 7897 / 7890）后重试',
                 )
+    return False
 
 
 def _format_build_diagnostics(
@@ -372,14 +422,28 @@ def _report_progress(
     registry.write_private(status_file, payload)
 
 
+def _short_download_error(exc: Exception) -> str:
+    if isinstance(exc, artifacts.DebianArtifactError):
+        return exc.code
+    code = getattr(exc, 'code', None)
+    if isinstance(code, int):
+        return f'http_{code}'
+    if isinstance(exc, TimeoutError) or isinstance(exc, socket.timeout):
+        return 'timeout'
+    return type(exc).__name__
+
+
 def ensure_debian_base_tar(
     state_dir: Path,
     *,
     staged_tar: Path | None = None,
     proxy_port: int | None = None,
+    mirror: str = 'official',
     progress_cb=None,
     cancel_check=None,
-) -> Path:
+    return_source: bool = False,
+) -> Path | tuple[Path, str]:
+    mirror_key = artifacts.validate_debian_mirror(mirror)
     cdir = artifacts.cache_dir(state_dir)
     registry.private_dir(artifacts.debian_root(state_dir))
     registry.private_dir(cdir)
@@ -388,7 +452,8 @@ def ensure_debian_base_tar(
         raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
     if staged_tar is not None:
         try:
-            return artifacts.copy_staged_verified(staged_tar, cdir, artifacts.DEBIAN_13_IMAGE)
+            copied = artifacts.copy_staged_verified(staged_tar, cdir, artifacts.DEBIAN_13_IMAGE)
+            return (copied, 'staged') if return_source else copied
         except artifacts.DebianArtifactError as exc:
             raise artifacts.DebianArtifactError('debian_digest_mismatch', str(exc)) from None
 
@@ -396,53 +461,130 @@ def ensure_debian_base_tar(
         if target.stat().st_size == artifacts.DEBIAN_13_IMAGE.size_bytes and artifacts.sha256_file(target) == artifacts.DEBIAN_13_IMAGE.sha256:
             if callable(progress_cb):
                 progress_cb('downloading_debian', 37, '已命中本地缓存且 SHA-256 校验通过的 Debian 13 官方镜像')
-            return target
+            return (target, 'cache') if return_source else target
 
-    fd, tmp_name = tempfile.mkstemp(prefix='.debian13-', suffix='.tar.xz.part', dir=str(cdir))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        with artifacts.pinned_urlopen(artifacts.DEBIAN_13_IMAGE, timeout=300, proxy_port=proxy_port) as resp, tmp_path.open('wb') as out:
-            h = hashlib.sha256()
-            total = 0
-            last_report = time.monotonic()
-            last_total = 0
-            while True:
+    candidates = artifacts.debian_cloud_image_candidates(mirror_key)
+    failures: list[str] = []
+    for idx, (source_key, candidate) in enumerate(candidates):
+        has_fallback = idx + 1 < len(candidates)
+        if callable(cancel_check) and cancel_check():
+            raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
+        source_label = '官方源' if source_key == 'official' else artifacts.DEBIAN_MIRRORS[source_key].label
+        req_timeout = _OFFICIAL_CONNECT_TIMEOUT_SECONDS if source_key == 'official' else _MIRROR_CONNECT_TIMEOUT_SECONDS
+        fd, tmp_name = tempfile.mkstemp(prefix='.debian13-', suffix='.tar.xz.part', dir=str(cdir))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with artifacts.pinned_urlopen(candidate, timeout=req_timeout, proxy_port=proxy_port) as resp, tmp_path.open('wb') as out:
                 if callable(cancel_check) and cancel_check():
                     raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
-                chunk = resp.read(512 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > artifacts.DEBIAN_13_IMAGE.size_bytes + 4096:
-                    raise artifacts.DebianArtifactError('debian_size_exceeded', 'Debian 镜像下载体积超出预期')
-                h.update(chunk)
-                out.write(chunk)
-                now = time.monotonic()
-                if callable(progress_cb) and (now - last_report >= 1.5 or total == artifacts.DEBIAN_13_IMAGE.size_bytes):
-                    fraction = min(1.0, total / artifacts.DEBIAN_13_IMAGE.size_bytes)
-                    pct = 26 + int(11 * fraction)
-                    speed = (total - last_total) / max(now - last_report, 0.001) / 1048576
-                    mib = total / (1024 * 1024)
-                    progress_cb('downloading_debian', pct, f'正在下载官方 Debian 13 ARM64 镜像（{fraction:.1%}，{mib:.1f} / {artifacts.DEBIAN_13_IMAGE.size_bytes / 1048576:.1f} MiB，{speed:.2f} MiB/s）')
-                    last_report = now
-                    last_total = total
-            out.flush()
-            os.fsync(out.fileno())
-        if total != artifacts.DEBIAN_13_IMAGE.size_bytes or h.hexdigest() != artifacts.DEBIAN_13_IMAGE.sha256:
-            raise artifacts.DebianArtifactError('debian_digest_mismatch', 'Debian 13 官方镜像校验和不匹配')
-        os.chmod(tmp_path, 0o600)
-        os.replace(str(tmp_path), str(target))
-        return target
-    finally:
-        if tmp_path.exists():
+                status = getattr(resp, 'status', 200)
+                if status is not None and status != 200:
+                    raise artifacts.DebianArtifactError('debian_bad_response', f'镜像返回状态码 {status}')
+                final_url = resp.geturl() if callable(getattr(resp, 'geturl', None)) else None
+                if isinstance(final_url, str) and final_url:
+                    parsed_final = urllib.parse.urlparse(final_url)
+                    if parsed_final.scheme != 'https' or not artifacts._host_allowed(parsed_final.hostname or '', candidate.allowed_hosts):
+                        raise artifacts.DebianArtifactError('disallowed_redirect', '下载重定向到未授权地址，已拒绝')
+                headers = getattr(resp, 'headers', None)
+                cl_raw = headers.get('Content-Length') if headers is not None and callable(getattr(headers, 'get', None)) else None
+                if cl_raw is not None:
+                    try:
+                        cl_val = int(str(cl_raw).strip())
+                    except ValueError:
+                        raise artifacts.DebianArtifactError('debian_bad_response', '镜像返回的 Content-Length 无效') from None
+                    if cl_val != candidate.size_bytes:
+                        raise artifacts.DebianArtifactError('debian_bad_response', '镜像返回的体积与预期不一致')
+                h = hashlib.sha256()
+                total = 0
+                now_init = time.monotonic()
+                last_report = now_init
+                last_total = 0
+                slow_since: float | None = None
+                slow_bytes = 0
+                while True:
+                    if callable(cancel_check) and cancel_check():
+                        raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
+                    chunk = resp.read(512 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > candidate.size_bytes:
+                        raise artifacts.DebianArtifactError('debian_size_exceeded', 'Debian 镜像下载体积超出预期')
+                    h.update(chunk)
+                    try:
+                        out.write(chunk)
+                    except OSError as exc:
+                        raise artifacts.DebianArtifactError('debian_disk_write_failed', f'写入本地缓存盘失败（{exc.errno or type(exc).__name__}）') from None
+                    now = time.monotonic()
+                    if has_fallback:
+                        if slow_since is None:
+                            slow_since = now_init
+                        slow_bytes += len(chunk)
+                        elapsed_slow = now - slow_since
+                        if elapsed_slow >= _MIRROR_SLOW_WINDOW_SECONDS:
+                            if slow_bytes / elapsed_slow < _MIRROR_MIN_RATE_BYTES:
+                                raise artifacts.DebianArtifactError('debian_mirror_slow', f'{source_label}下载速率过低，切换回退源')
+                            slow_since = now
+                            slow_bytes = 0
+                    if callable(progress_cb) and (now - last_report >= 1.5 or total == candidate.size_bytes):
+                        fraction = min(1.0, total / candidate.size_bytes)
+                        pct = 26 + int(11 * fraction)
+                        speed = (total - last_total) / max(now - last_report, 0.001) / 1048576
+                        mib = total / (1024 * 1024)
+                        prefix = '正在下载官方 Debian 13 ARM64 镜像' if source_key == 'official' else f'正在经 {source_label} 下载 Debian 13 官方镜像（完成后校验 SHA-256）'
+                        progress_cb('downloading_debian', pct, f'{prefix}（{fraction:.1%}，{mib:.1f} / {candidate.size_bytes / 1048576:.1f} MiB，{speed:.2f} MiB/s）')
+                        last_report = now
+                        last_total = total
+                try:
+                    out.flush()
+                    os.fsync(out.fileno())
+                except OSError as exc:
+                    raise artifacts.DebianArtifactError('debian_disk_write_failed', f'刷盘保存本地缓存失败（{exc.errno or type(exc).__name__}）') from None
+            if total < candidate.size_bytes:
+                raise artifacts.DebianArtifactError('debian_short_read', 'Debian 13 镜像下载不完整（连接提前中断）')
+            if total != candidate.size_bytes or h.hexdigest() != candidate.sha256:
+                raise artifacts.DebianArtifactError('debian_digest_mismatch', 'Debian 13 官方镜像校验和不匹配')
             try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+                os.chmod(tmp_path, 0o600)
+                os.replace(str(tmp_path), str(target))
+            except OSError as exc:
+                raise artifacts.DebianArtifactError('debian_disk_write_failed', f'保存 Debian 13 镜像缓存失败（{exc.errno or type(exc).__name__}）') from None
+            return (target, source_key) if return_source else target
+        except artifacts.DebianArtifactError as exc:
+            if exc.code not in _FALLBACK_ARTIFACT_ERROR_CODES or not has_fallback:
+                if len(candidates) > 1 and exc.code in _FALLBACK_ARTIFACT_ERROR_CODES:
+                    failures.append(f'{source_key}:{_short_download_error(exc)}')
+                    raise artifacts.DebianArtifactError('debian_download_failed', f'Debian 13 镜像下载失败（{", ".join(failures)}）') from None
+                raise
+            failures.append(f'{source_key}:{_short_download_error(exc)}')
+            if callable(progress_cb):
+                progress_cb('downloading_debian', 26, f'{source_label}下载失败（{_short_download_error(exc)}），改用官方源下载…')
+        except (OSError, http.client.HTTPException) as exc:
+            reason = _short_download_error(exc)
+            failures.append(f'{source_key}:{reason}')
+            if not has_fallback:
+                if len(candidates) == 1:
+                    raise
+                raise artifacts.DebianArtifactError('debian_download_failed', f'Debian 13 镜像下载失败（{", ".join(failures)}）') from None
+            if callable(progress_cb):
+                progress_cb('downloading_debian', 26, f'{source_label}下载失败（{reason}），改用官方源下载…')
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    raise artifacts.DebianArtifactError('debian_download_failed', f'Debian 13 镜像下载失败（{", ".join(failures)}）')
 
 
-def _build_builder_script(*, proxy_port: int | None) -> str:
+def _build_builder_script(
+    *,
+    proxy_port: int | None,
+    mirror: str = 'official',
+    mirror_direct: bool = False,
+) -> str:
+    mirror_key = artifacts.validate_debian_mirror(mirror)
     proxy_lines = ''
     if proxy_port:
         proxy_lines = (
@@ -452,6 +594,75 @@ def _build_builder_script(*, proxy_port: int | None) -> str:
             'export HTTPS_PROXY="$https_proxy"\n'
             'export no_proxy="127.0.0.1,localhost"\n'
             'export NO_PROXY="$no_proxy"\n'
+        )
+    gui_pkgs = (
+        "  ca-certificates curl gnupg dbus-x11 xauth x11-xserver-utils \\\n"
+        "  openbox tint2 lxterminal tigervnc-standalone-server tigervnc-tools \\\n"
+        f"  {' '.join(artifacts.PINYIN_PACKAGES)} chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\\n"
+        "  libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libasound2t64 libgtk-3-0"
+    )
+    apt_retries = '5' if mirror_key == 'official' else '2'
+    mirror_setup = ''
+    mirror_restore = ''
+    mirror_verify = ''
+    gui_install_block = (
+        'apt-get update -y\n'
+        'install_packages --no-install-recommends \\\n'
+        f'{gui_pkgs}'
+    )
+    if mirror_key != 'official':
+        mirror_host = artifacts.DEBIAN_MIRRORS[mirror_key].apt_host
+        all_mirror_hosts_re = '|'.join(
+            re.escape(spec.apt_host)
+            for k, spec in artifacts.DEBIAN_MIRRORS.items()
+            if k != 'official'
+        )
+        direct_block = ''
+        if proxy_port and mirror_direct:
+            direct_block = (
+                f'MIRROR_IPS="$(getent ahostsv4 {mirror_host} 2>/dev/null | awk \'{{print $1}}\' | sort -u || true)"\n'
+                'if [ -n "$MIRROR_IPS" ] && ! printf "%s\\n" "$MIRROR_IPS" | grep -qE '
+                '\'^(0\\.|10\\.|127\\.|169\\.254\\.|172\\.(1[6-9]|2[0-9]|3[0-1])\\.|192\\.168\\.|100\\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\\.|198\\.1[89]\\.|22[4-9]\\.|23[0-9]\\.|24[0-9]\\.|25[0-5]\\.)\'; then\n'
+                '  cat <<\'DIRECTCFG\' > /etc/apt/apt.conf.d/79gold-mirror-direct\n'
+                f'Acquire::https::Proxy::{mirror_host} "DIRECT";\n'
+                f'Acquire::http::Proxy::{mirror_host} "DIRECT";\n'
+                'DIRECTCFG\n'
+                'fi\n'
+            )
+        mirror_setup = (
+            'mkdir -p /root/.gold-apt-mirrors.orig\n'
+            'cp -a /etc/apt/mirrors/debian.list /root/.gold-apt-mirrors.orig/debian.list\n'
+            'cp -a /etc/apt/mirrors/debian-security.list /root/.gold-apt-mirrors.orig/debian-security.list\n'
+            'restore_official_mirrors() {\n'
+            '  if [ -f /root/.gold-apt-mirrors.orig/debian.list ]; then\n'
+            '    cp -f /root/.gold-apt-mirrors.orig/debian.list /etc/apt/mirrors/debian.list\n'
+            '  fi\n'
+            '  if [ -f /root/.gold-apt-mirrors.orig/debian-security.list ]; then\n'
+            '    cp -f /root/.gold-apt-mirrors.orig/debian-security.list /etc/apt/mirrors/debian-security.list\n'
+            '  fi\n'
+            '  rm -f /etc/apt/apt.conf.d/79gold-mirror-direct\n'
+            '}\n'
+            f"printf 'https://{mirror_host}/debian\\tpriority:1\\nhttps://deb.debian.org/debian\\tpriority:2\\n' > /etc/apt/mirrors/debian.list\n"
+            f"printf 'https://{mirror_host}/debian-security\\tpriority:1\\nhttps://deb.debian.org/debian-security\\tpriority:2\\n' > /etc/apt/mirrors/debian-security.list\n"
+            f'{direct_block}\n'
+        )
+        gui_install_block = (
+            'if ! (apt-get update -y && install_packages --no-install-recommends \\\n'
+            f'{gui_pkgs}); then\n'
+            '  echo "Mirror APT failed, falling back to official Debian mirrors" >&2\n'
+            '  restore_official_mirrors\n'
+            '  rm -rf /var/lib/apt/lists/*\n'
+            '  apt-get update -y\n'
+            '  install_packages --no-install-recommends \\\n'
+            f'{gui_pkgs}\n'
+            'fi'
+        )
+        mirror_restore = (
+            'restore_official_mirrors\n'
+            'rm -rf /root/.gold-apt-mirrors.orig\n'
+        )
+        mirror_verify = (
+            f"grep -q 'deb.debian.org' /etc/apt/mirrors/debian.list && ! grep -rqE '{all_mirror_hosts_re}' /etc/apt/\n"
         )
     return f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -468,7 +679,7 @@ if [ -f /etc/apt/sources.list.d/debian.sources ]; then
   sed -i 's/ trixie-backports//g' /etc/apt/sources.list.d/debian.sources
 fi
 cat <<'APTCFG' > /etc/apt/apt.conf.d/80gold-retries
-Acquire::Retries "5";
+Acquire::Retries "{apt_retries}";
 Acquire::http::Timeout "30";
 Acquire::https::Timeout "30";
 Acquire::ForceIPv4 "true";
@@ -484,14 +695,9 @@ install_packages() {{
   done)
 }}
 
-stage=gui_deps
+{mirror_setup}stage=gui_deps
 echo "STEP=gui_deps" > /mnt/gvm-out/step.txt
-apt-get update -y
-install_packages --no-install-recommends \\
-  ca-certificates curl gnupg dbus-x11 xauth x11-xserver-utils \\
-  openbox tint2 lxterminal tigervnc-standalone-server tigervnc-tools \\
-  {' '.join(artifacts.PINYIN_PACKAGES)} chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\
-  libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libasound2t64 libgtk-3-0
+{gui_install_block}
 
 stage=signing_key
 echo "STEP=claude_desktop" > /mnt/gvm-out/step.txt
@@ -547,14 +753,14 @@ MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme
 DESK
 update-desktop-database /usr/share/applications 2>/dev/null || true
 
-apt-get clean
+{mirror_restore}apt-get clean
 rm -rf /var/lib/apt/lists/*
-cloud-init clean --logs --machine-id || rm -rf /var/lib/cloud/instances /var/lib/cloud/instance /var/lib/cloud/sem /var/lib/cloud/data /var/log/cloud-init*
+cloud-init clean --logs --machine-id || {{ echo "cloud-init clean failed, using shell fallback" >&2; rm -rf /var/lib/cloud/instances /var/lib/cloud/instance /var/lib/cloud/sem /var/lib/cloud/data /var/log/cloud-init*; }}
 truncate -s 0 /etc/machine-id
 rm -f /var/lib/dbus/machine-id /var/lib/systemd/random-seed /etc/ssh/ssh_host_*
 rm -rf /home/golduser/.cache /tmp/*
 find /var/log -type f -delete
-sync
+{mirror_verify}sync
 echo "OK" > /mnt/gvm-out/BUILD_OK
 sync
 trap - EXIT
@@ -571,10 +777,17 @@ poweroff -ff 2>/dev/null || echo o > /proc/sysrq-trigger 2>/dev/null || poweroff
 """
 
 
-def _make_builder_seed(seed_iso: Path, *, work_root: Path, proxy_port: int | None) -> None:
+def _make_builder_seed(
+    seed_iso: Path,
+    *,
+    work_root: Path,
+    proxy_port: int | None,
+    mirror: str = 'official',
+    mirror_direct: bool = False,
+) -> None:
     tmp = Path(tempfile.mkdtemp(prefix='seed-', dir=str(work_root)))
     os.chmod(tmp, 0o700)
-    script = _build_builder_script(proxy_port=proxy_port)
+    script = _build_builder_script(proxy_port=proxy_port, mirror=mirror, mirror_direct=mirror_direct)
     try:
         (tmp / 'meta-data').write_text(f'instance-id: gold-build-{int(time.time())}\nlocal-hostname: gold-golden\n', encoding='utf-8')
         b64 = base64.b64encode(script.encode('utf-8')).decode('ascii')
@@ -604,10 +817,12 @@ def build_golden_template(
     staged_tar: Path | None = None,
     disk_gib: int = 16,
     proxy_port: int | None = None,
+    mirror: str = 'official',
     status_file: Path | None = None,
     job_id: str = 'cli-build',
     build_timeout_seconds: float | None = None,
 ) -> dict:
+    mirror_key = artifacts.validate_debian_mirror(mirror)
     started_at = _now_iso()
     cancel_requested = False
     prev_sigterm = None
@@ -653,7 +868,7 @@ def build_golden_template(
         _check_cancelled()
 
         report('preparing_tools', 5, '正在检查网络环境并编译签名原生虚拟化引擎 GoldDebianVM')
-        _preflight_build_network(proxy_port=proxy_port)
+        mirror_direct = _preflight_build_network(proxy_port=proxy_port, mirror=mirror_key)
         _check_cancelled()
         helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
         _check_cancelled()
@@ -676,14 +891,19 @@ def build_golden_template(
         )
         _check_cancelled()
 
-        report('downloading_debian', 26, '正在获取并校验官方 Debian 13 ARM64 镜像')
-        tar_path = ensure_debian_base_tar(
+        dl_source_label = '官方源' if mirror_key == 'official' else artifacts.DEBIAN_MIRRORS[artifacts.DEBIAN_MIRRORS[mirror_key].cloud_mirror_key or 'official'].label
+        report('downloading_debian', 26, f'正在获取并校验 Debian 13 官方镜像（来源：{dl_source_label}）')
+        tar_result = ensure_debian_base_tar(
             state_dir,
             staged_tar=staged_tar,
             proxy_port=proxy_port,
+            mirror=mirror_key,
             progress_cb=report,
             cancel_check=is_cancelled,
+            return_source=True,
         )
+        assert isinstance(tar_result, tuple)
+        tar_path, cloud_source = tar_result
         _check_cancelled()
 
         # Canonical private 0700 workdir under STATE_DIR/debian/tmp (never symlinked /tmp!).
@@ -702,7 +922,13 @@ def build_golden_template(
             _check_cancelled()
 
             seed_iso = work / 'seed.iso'
-            _make_builder_seed(seed_iso, work_root=work, proxy_port=proxy_port)
+            _make_builder_seed(
+                seed_iso,
+                work_root=work,
+                proxy_port=proxy_port,
+                mirror=mirror_key,
+                mirror_direct=mirror_direct,
+            )
             _check_cancelled()
 
             build_policy = debian_policy.DebianBuildPacketPolicy(proxy_port=proxy_port, guest_mac=GUEST_MAC)
@@ -817,15 +1043,20 @@ def build_golden_template(
                                 last_step = message
                         snap = build_policy.snapshot()
                         counters = snap.get('counters') or {}
-                        if proxy_port is None and counters.get('drop.non_public_ip', 0) >= 5 and total_received < 16384:
+                        if (proxy_port is None or mirror_direct) and counters.get('drop.non_public_ip', 0) >= 5 and total_received < 16384:
                             if blocked_since is None:
                                 blocked_since = now
                             elif now - blocked_since >= _NETWORK_BLOCK_ABORT_SECONDS:
                                 avg_rate = sum(b for _, b in rate_window) / max(1.0, min(60.0, now - t_start)) / 1048576
+                                block_msg = (
+                                    '国内镜像直连出站被策略拦截（疑似本机代理 Fake-IP），请改用官方源后重试'
+                                    if proxy_port is not None
+                                    else '构建虚拟机出站被策略拦截（疑似本机代理 Fake-IP 或非公网 DNS 解析）'
+                                )
                                 raise artifacts.DebianArtifactError(
                                     'fake_ip_dns_detected',
                                     _format_build_diagnostics(
-                                        '构建虚拟机出站被策略拦截（疑似本机代理 Fake-IP 或非公网 DNS 解析）',
+                                        block_msg,
                                         last_step=last_step,
                                         avg_rate_mib=avg_rate,
                                         packet_stats=snap,
@@ -909,7 +1140,21 @@ def build_golden_template(
                     raise artifacts.DebianArtifactError('golden_build_failed', 'Debian 13 母镜像构建未正常完成，已保留上一代模板')
 
                 report('importing_golden', 95, '正在发布新代际 Debian 13 母镜像并原子切换')
-                meta = artifacts.import_golden_template(state_dir, disk, efi)
+                meta = artifacts.import_golden_template(
+                    state_dir,
+                    disk,
+                    efi,
+                    features={
+                        'claude_desktop': True,
+                        'claude_cli': True,
+                        'chromium': True,
+                        'tint2': True,
+                        'lxterminal': True,
+                        'cjk_fonts': True,
+                        'apt_mirror': mirror_key,
+                        'cloud_image_source': cloud_source,
+                    },
+                )
                 build_succeeded = True
                 report('completed', 100, f'Debian 13 母镜像已构建完成（实占 {meta["allocated_mib"]} MiB）')
                 return meta
@@ -968,6 +1213,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--debian-tar-xz', type=Path, default=None)
     ap.add_argument('--disk-gib', type=int, default=16)
     ap.add_argument('--proxy-port', type=int, default=None)
+    ap.add_argument('--mirror', choices=tuple(artifacts.DEBIAN_MIRRORS), default='official')
     ap.add_argument('--status-file', type=Path, default=None)
     ap.add_argument('--job-id', default='cli-build')
     args = ap.parse_args(argv)
@@ -978,6 +1224,7 @@ def main(argv: list[str] | None = None) -> int:
             staged_tar=args.debian_tar_xz,
             disk_gib=args.disk_gib,
             proxy_port=args.proxy_port,
+            mirror=args.mirror,
             status_file=args.status_file,
             job_id=args.job_id,
         )

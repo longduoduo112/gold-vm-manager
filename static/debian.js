@@ -43,11 +43,41 @@
     orphaned_state: '这台电脑存在残留进程，请先点击「强制停止残留进程」清理。',
     fake_ip_dns_detected: '本机代理/TUN 开启了 Fake-IP。请点「重新准备」，填入代理软件的 HTTP 端口（如 7897 / 7890）后再开始。',
     proxy_preflight_failed: '本机代理端口测试未通过。请确认代理软件已启动，且填的是 HTTP/混合端口（不是 SOCKS 端口）。',
-    golden_build_timeout: '下载或安装耗时超过上限。请点「重新准备」，填写本机代理软件的 HTTP 端口（如 7897 / 7890）或切换更快节点后重试。',
+    golden_build_timeout: '下载或安装耗时超过上限。请点「重新准备」，填写本机代理软件的 HTTP 端口（如 7897 / 7890）或选择国内镜像源后重试。',
     golden_build_stalled: '准备过程长时间无网络或安装进展。请点「重新准备」，检查代理端口与节点连通性后重试。',
+    debian_download_failed: 'Debian 13 系统镜像下载失败。请点「重新准备」，尝试切换国内镜像源（如中科大/南大）或填写代理端口后重试。',
+    debian_disk_write_failed: '写入本地磁盘缓存失败，请检查 Mac 剩余磁盘空间后重试。',
   };
 
   const BUILD_PROXY_STORAGE_KEY = 'gold-debian-build-proxy-port';
+  const BUILD_MIRROR_STORAGE_KEY = 'gold-debian-build-mirror';
+  const DEBIAN_MIRROR_OPTIONS = [
+    { value: 'official', label: '官方源（默认，deb.debian.org）' },
+    { value: 'ustc', label: '中科大镜像（USTC · APT 与系统镜像均支持）' },
+    { value: 'nju', label: '南京大学镜像（NJU · APT 与系统镜像均支持）' },
+    { value: 'sjtu', label: '上海交大镜像（SJTU · APT 与系统镜像均支持）' },
+    { value: 'tuna', label: '清华大学镜像（TUNA · APT 镜像，系统镜像经中科大/官方）' },
+    { value: 'aliyun', label: '阿里云镜像（Aliyun · APT 镜像，系统镜像经中科大/官方）' },
+  ];
+  const DEBIAN_MIRROR_KEYS = new Set(DEBIAN_MIRROR_OPTIONS.map((o) => o.value));
+
+  function savedBuildMirror() {
+    try {
+      const raw = window.localStorage?.getItem(BUILD_MIRROR_STORAGE_KEY) || '';
+      return DEBIAN_MIRROR_KEYS.has(raw) ? raw : 'official';
+    } catch {
+      return 'official';
+    }
+  }
+
+  function saveBuildMirror(mirror) {
+    try {
+      const key = DEBIAN_MIRROR_KEYS.has(mirror) ? mirror : 'official';
+      window.localStorage?.setItem(BUILD_MIRROR_STORAGE_KEY, key);
+    } catch {
+      // Ignore storage failures in restricted webviews.
+    }
+  }
 
   function savedBuildProxyPort() {
     try {
@@ -294,18 +324,31 @@
   function fieldNode(spec) {
     const wrap = el('div', 'field');
     const label = el('label', '', spec.label);
-    const input = el('input', '');
     const id = `debian-f-${spec.name}-${Math.random().toString(36).slice(2, 8)}`;
-    input.id = id;
     label.htmlFor = id;
-    input.type = spec.type || 'text';
-    input.autocomplete = 'off';
-    input.spellcheck = false;
-    if (spec.placeholder) input.placeholder = spec.placeholder;
-    if (spec.value !== undefined && spec.value !== null) input.value = String(spec.value);
-    if (spec.min !== undefined) input.min = String(spec.min);
-    if (spec.max !== undefined) input.max = String(spec.max);
-    if (spec.required !== false) input.required = true;
+    let input;
+    if (spec.type === 'select') {
+      input = document.createElement('select');
+      input.id = id;
+      for (const optSpec of (spec.options || [])) {
+        const opt = document.createElement('option');
+        opt.value = String(optSpec.value);
+        opt.textContent = String(optSpec.label);
+        input.append(opt);
+      }
+      if (spec.value !== undefined && spec.value !== null) input.value = String(spec.value);
+    } else {
+      input = el('input', '');
+      input.id = id;
+      input.type = spec.type || 'text';
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      if (spec.placeholder) input.placeholder = spec.placeholder;
+      if (spec.value !== undefined && spec.value !== null) input.value = String(spec.value);
+      if (spec.min !== undefined) input.min = String(spec.min);
+      if (spec.max !== undefined) input.max = String(spec.max);
+      if (spec.required !== false) input.required = true;
+    }
     wrap.append(label, input);
     if (spec.hint) wrap.append(el('small', '', spec.hint));
     return { wrap, input };
@@ -404,6 +447,14 @@
         ? '重新下载并安装一遍系统模板，通常几分钟，取决于网速。'
         : '第一次使用要下载并安装 Debian 系统、桌面、Chromium 浏览器和 Claude，通常几分钟，取决于网速。准备好以后，新建一台电脑只要几秒。',
       fields: [
+        {
+          name: 'mirror',
+          label: 'Debian 软件源与系统镜像下载源',
+          type: 'select',
+          value: savedBuildMirror(),
+          options: DEBIAN_MIRROR_OPTIONS,
+          hint: '国内网络推荐选「中科大」或「南京大学」加速；仅影响 Debian 系统与软件包下载（所有文件均严格核验官方 GPG 签名或 SHA-256，所选镜像站会看到本次构建下载请求；Claude 始终从官方源下载）。',
+        },
         { name: 'proxy_port', label: '下载时用的本机代理端口（可选，国内或开了 Clash/Surge 时推荐填写）', type: 'number', value: savedBuildProxyPort(), min: 1024, max: 65535, required: false, placeholder: '例如 7897 或 7890', hint: '填写你 Mac 上代理软件的 HTTP/混合端口（不要填 SOCKS 端口）。只在准备时用，不影响电脑运行时的网络。' },
       ],
       advanced: [
@@ -412,6 +463,9 @@
       submitLabel: '开始准备',
       onSubmit: async (v) => {
         const body = { disk_gib: v.disk_gib || 16 };
+        const mirror = DEBIAN_MIRROR_KEYS.has(v.mirror) ? v.mirror : 'official';
+        saveBuildMirror(mirror);
+        if (mirror !== 'official') body.mirror = mirror;
         if (v.proxy_port !== null && !Number.isNaN(v.proxy_port)) {
           body.proxy_port = v.proxy_port;
           saveBuildProxyPort(v.proxy_port);

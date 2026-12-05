@@ -5,7 +5,7 @@ No import side effects; Python 3.9+ stdlib + repo host_tools/host_artifacts only
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import errno
 import gzip
@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import MappingProxyType
 import urllib.parse
 import urllib.request
 import uuid
@@ -74,6 +75,109 @@ HELPER_NAME = 'GoldDebianVM'
 HELPER_SOURCE = 'GoldDebianVM.swift'
 HELPER_ENTITLEMENTS = 'CleanVMInstaller.entitlements.plist'
 GEN_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+_MIRROR_HOST_RE = re.compile(r'^[a-z0-9][a-z0-9.-]{0,126}[a-z0-9]$')
+_CLOUD_IMAGE_MIRROR_PREFIX = '/debian-cdimage/cloud/trixie/20261130-2678'
+
+
+@dataclass(frozen=True)
+class DebianMirrorSpec:
+    key: str
+    label: str
+    apt_host: str
+    cloud_mirror_key: str | None = None
+    cloud_host: str | None = None
+    cloud_path_prefix: str | None = None
+
+
+DEBIAN_MIRRORS: MappingProxyType[str, DebianMirrorSpec] = MappingProxyType({
+    'official': DebianMirrorSpec(
+        key='official',
+        label='官方源（deb.debian.org）',
+        apt_host='deb.debian.org',
+        cloud_mirror_key=None,
+        cloud_host=None,
+        cloud_path_prefix=None,
+    ),
+    'ustc': DebianMirrorSpec(
+        key='ustc',
+        label='中科大镜像（USTC）',
+        apt_host='mirrors.ustc.edu.cn',
+        cloud_mirror_key='ustc',
+        cloud_host='mirrors.ustc.edu.cn',
+        cloud_path_prefix=_CLOUD_IMAGE_MIRROR_PREFIX,
+    ),
+    'nju': DebianMirrorSpec(
+        key='nju',
+        label='南京大学镜像（NJU）',
+        apt_host='mirrors.nju.edu.cn',
+        cloud_mirror_key='nju',
+        cloud_host='mirrors.nju.edu.cn',
+        cloud_path_prefix=_CLOUD_IMAGE_MIRROR_PREFIX,
+    ),
+    'sjtu': DebianMirrorSpec(
+        key='sjtu',
+        label='上海交大镜像（SJTU）',
+        apt_host='mirror.sjtu.edu.cn',
+        cloud_mirror_key='sjtu',
+        cloud_host='mirror.sjtu.edu.cn',
+        cloud_path_prefix=_CLOUD_IMAGE_MIRROR_PREFIX,
+    ),
+    'tuna': DebianMirrorSpec(
+        key='tuna',
+        label='清华大学镜像（TUNA）',
+        apt_host='mirrors.tuna.tsinghua.edu.cn',
+        cloud_mirror_key='ustc',
+        cloud_host=None,
+        cloud_path_prefix=None,
+    ),
+    'aliyun': DebianMirrorSpec(
+        key='aliyun',
+        label='阿里云镜像（Aliyun）',
+        apt_host='mirrors.aliyun.com',
+        cloud_mirror_key='ustc',
+        cloud_host=None,
+        cloud_path_prefix=None,
+    ),
+})
+
+
+def _assert_mirror_catalog_invariants() -> None:
+    for key, spec in DEBIAN_MIRRORS.items():
+        assert key == spec.key and _MIRROR_HOST_RE.fullmatch(spec.apt_host), f'invalid apt_host for {key}'
+        if spec.cloud_host is not None:
+            assert _MIRROR_HOST_RE.fullmatch(spec.cloud_host), f'invalid cloud_host for {key}'
+            assert spec.cloud_path_prefix == _CLOUD_IMAGE_MIRROR_PREFIX, f'invalid cloud_path_prefix for {key}'
+        if spec.cloud_mirror_key is not None:
+            target = DEBIAN_MIRRORS[spec.cloud_mirror_key]
+            assert target.cloud_host is not None and target.cloud_path_prefix == _CLOUD_IMAGE_MIRROR_PREFIX
+
+
+_assert_mirror_catalog_invariants()
+
+
+def validate_debian_mirror(raw: object) -> str:
+    """Strictly validate mirror selection key; never strips, lowercases, or accepts arbitrary URLs."""
+    if raw is None:
+        return 'official'
+    if type(raw) is not str or raw not in DEBIAN_MIRRORS:
+        raise DebianArtifactError('invalid_mirror', '软件源镜像选项无效')
+    return raw
+
+
+def debian_cloud_image_candidates(mirror_key: str = 'official') -> tuple[tuple[str, PinnedArtifact], ...]:
+    """Return ordered (source_key, PinnedArtifact) download candidates, always ending with official."""
+    key = validate_debian_mirror(mirror_key)
+    spec = DEBIAN_MIRRORS[key]
+    if spec.cloud_mirror_key is None:
+        return (('official', DEBIAN_13_IMAGE),)
+    cloud_spec = DEBIAN_MIRRORS[spec.cloud_mirror_key]
+    assert cloud_spec.cloud_host is not None and cloud_spec.cloud_path_prefix is not None
+    mirror_artifact = replace(
+        DEBIAN_13_IMAGE,
+        url=f'https://{cloud_spec.cloud_host}{cloud_spec.cloud_path_prefix}/{DEBIAN_13_IMAGE.filename}',
+        allowed_hosts=(cloud_spec.cloud_host,),
+    )
+    return ((cloud_spec.key, mirror_artifact), ('official', DEBIAN_13_IMAGE))
 
 
 def _host_allowed(host: str, allowed_hosts: tuple[str, ...]) -> bool:
@@ -401,11 +505,17 @@ def ensure_debian_gvproxy(
             raise DebianArtifactError('gvproxy_acquire_failed', f'无法获取或验签官方 gvproxy（{exc.code}）') from None
 
     # Copy verified bytes into private debian/bin/gvproxy (preserving quarantine if present).
+    # Use stream copy instead of shutil.copyfile because Python on macOS uses _fcopyfile,
+    # which lets XNU attach a rewritten com.apple.quarantine value (0283;...;;) that fails
+    # quarantine_policy.propagate's exact-match check.
     fd, tmp_name = tempfile.mkstemp(prefix='.gvproxy-', dir=str(bin_dir))
     os.close(fd)
     tmp = Path(tmp_name)
     try:
-        shutil.copyfile(source, tmp)
+        with source.open('rb') as src_f, tmp.open('wb') as dst_f:
+            shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+            dst_f.flush()
+            os.fsync(dst_f.fileno())
         if sys.platform == 'darwin':
             has_quarantine = False
             try:
@@ -481,7 +591,7 @@ def ensure_mihomo_linux(
         os.close(fd)
         tmp_gz = Path(tmp_name)
         try:
-            with pinned_urlopen(MIHOMO_LINUX_ARM64, timeout=120, proxy_port=proxy_port) as resp, tmp_gz.open('wb') as out:
+            with pinned_urlopen(MIHOMO_LINUX_ARM64, timeout=45, proxy_port=proxy_port) as resp, tmp_gz.open('wb') as out:
                 h = hashlib.sha256()
                 total = 0
                 while True:

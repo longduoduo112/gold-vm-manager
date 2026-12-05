@@ -825,6 +825,37 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
         self.assertTrue(lock_held_during_emit)
         self.assertFalse(any(lock_held_during_emit))
 
+    def test_start_golden_build_validates_and_forwards_mirror_arg(self):
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+        for bad in ('USTC', 'https://evil.example', '', True, 123):
+            with self.subTest(bad=bad), self.assertRaises(debian_engine.DebianControllerError) as ctx:
+                ctrl.start_golden_build({'disk_gib': 16, 'mirror': bad})
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ('invalid_mirror', 400))
+
+        spawned = []
+        class _FakeProc:
+            pid = 424242
+            def wait(self): return 0
+
+        def fake_popen(argv, **_kw):
+            spawned.append(list(argv))
+            return _FakeProc()
+
+        with unittest.mock.patch.object(debian_engine.subprocess, 'Popen', side_effect=fake_popen), \
+                unittest.mock.patch.object(debian_engine, '_reap_process'):
+            res = ctrl.start_golden_build({'disk_gib': 16, 'mirror': 'ustc', 'proxy_port': 7897})
+        self.assertTrue(res['ok'])
+        self.assertIn('--mirror', spawned[0])
+        self.assertEqual(spawned[0][spawned[0].index('--mirror') + 1], 'ustc')
+
+        # Mark first job failed so we can test official omits --mirror
+        (self.state_dir / 'debian' / 'golden-build.json').unlink()
+        with unittest.mock.patch.object(debian_engine.subprocess, 'Popen', side_effect=fake_popen), \
+                unittest.mock.patch.object(debian_engine, '_reap_process'):
+            res2 = ctrl.start_golden_build({'disk_gib': 16, 'mirror': 'official'})
+        self.assertTrue(res2['ok'])
+        self.assertNotIn('--mirror', spawned[1])
+
 
 if __name__ == '__main__':
     unittest.main()
