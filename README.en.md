@@ -26,9 +26,14 @@ First setup uses ordinary networking. After setup, Protected Start restricts out
 
 ## Install the manager (host Mac)
 
-1. **Check first:** Apple Silicon, **macOS 14.0 or newer** (for the manager app, source builds, and Debian 13 desktops; validated on **macOS 26.6.2**; macOS VM one-click preinstall requires **macOS 26.6.2 or newer** to match the pinned 26.6.2 restore image), Apple Command Line Tools or Xcode, system Python 3.9+, and system Ruby with Psych. Version 1.5.1 accepts whole-number disk sizes from **30 to 1024 GiB**, default 50. For a 30 GiB guest on a single host volume, allow **42 GiB** free when reusing the reviewed IPSW cache, or **62 GiB** for a new download or local import. Small disks leave less room for apps and updates. The previous 1.5.0 release has a 50 GiB minimum and an 82 GiB preflight.
-2. Download the [v1.7.5 disk image](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg), open it, and copy the app to Applications. If the local service is unavailable after upgrading, let any active jobs finish, restart the Mac, and open the new app.
-3. This build is ad-hoc signed and has no Apple notarization. For a local source build, see the [source installation guide](SOURCE_INSTALL.md).
+| Feature | Host requirement (Apple Silicon required) |
+| --- | --- |
+| **Manager app + Debian 13 desktop (recommended)** | **macOS 14.0 or newer** (validated on macOS 26.6.2) |
+| **macOS VM one-click preinstall** | **macOS 26.6.2 or newer** (matches the pinned 26.6.2 restore image) |
+
+1. **Check first:** Apple Silicon, a matching macOS version above, Apple Command Line Tools or Xcode, system Python 3.9+, and system Ruby with Psych. Version 1.5.1 accepts whole-number macOS VM disk sizes from **30 to 1024 GiB**, default 50. For a 30 GiB guest on a single host volume, allow **42 GiB** free when reusing the reviewed IPSW cache, or **62 GiB** for a new download or local import. Small disks leave less room for apps and updates. The previous 1.5.0 release has a 50 GiB minimum and an 82 GiB preflight.
+2. On **macOS 26.6.2 or newer**, you can download the [v1.7.5 disk image](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg), open it, and copy the app to Applications. If the local service is unavailable after upgrading, let any active jobs finish, restart the Mac, and open the new app.
+3. On **macOS 14.0–26.6.1** (until a new DMG release is published), download the latest `main` source and run `./Install.command` to build locally (`LSMinimumSystemVersion` is now `14.0`). This build is ad-hoc signed and has no Apple notarization. See the [source installation guide](SOURCE_INSTALL.md).
 
 Debian desktops require TigerVNC. Install TigerVNC.app in Applications or your personal Applications folder (with Homebrew, run `brew install --cask tigervnc`). Open Desktop signs you in automatically.
 

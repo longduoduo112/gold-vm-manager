@@ -24,9 +24,14 @@
 
 ## 安装管理器（宿主 Mac）
 
-1. **先核对：**Apple Silicon、**macOS 14.0 及以上**（管理器、源码构建与 Debian 13 桌面均支持；当前在 **macOS 26.6.2** 验证；若使用 macOS 虚拟机一键预装则需 **macOS 26.6.2 及以上**，以匹配固定的 26.6.2 恢复镜像）、Apple Command Line Tools 或 Xcode、系统 Python 3.9+ 和 Ruby/Psych。1.5.1 版新建磁盘可设 **30–1024 GiB**（整数，默认 50）。选 30 GiB、镜像和虚拟盘在同一卷时，复用镜像需 **42 GiB** 可用空间，下载或重新导入则需 **62 GiB**。30 GiB 盘后续的应用与系统更新空间较紧。旧版 1.5.0 要求最低 50 GiB、至少 82 GiB 可用空间。
-2. 下载 [v1.7.5 安装包](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg)，打开 DMG，将 App 拷到“应用程序”后打开。升级时若提示本机服务未就绪，请在现有任务结束后重新启动 Mac，再打开新版。
-3. 此版使用本地临时签名，未经 Apple 公证。如需从源码安装，请参阅[源码安装指南](SOURCE_INSTALL.md)。
+| 功能 | 宿主系统要求（均需 Apple Silicon / M 系列芯片） |
+| --- | --- |
+| **管理器 + Debian 13 桌面（主推）** | **macOS 14.0 及以上**（当前在 macOS 26.6.2 实机验证） |
+| **macOS 虚拟机一键预装** | **macOS 26.6.2 及以上**（匹配固定的 26.6.2 恢复镜像） |
+
+1. **先核对：**Apple Silicon（M1/M2/M3/M4 等）、对应上述版本的 macOS、Apple Command Line Tools 或 Xcode、系统 Python 3.9+ 和 Ruby/Psych。1.5.1 版新建 macOS 磁盘可设 **30–1024 GiB**（整数，默认 50）。选 30 GiB、镜像和虚拟盘在同一卷时，复用镜像需 **42 GiB** 可用空间，下载或重新导入则需 **62 GiB**。30 GiB 盘后续的应用与系统更新空间较紧。旧版 1.5.0 要求最低 50 GiB、至少 82 GiB 可用空间。
+2. **macOS 26.6.2 及以上**用户可直接下载 [v1.7.5 安装包](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg)，打开 DMG，将 App 拷到“应用程序”后打开。升级时若提示本机服务未就绪，请在现有任务结束后重新启动 Mac，再打开新版。
+3. **macOS 14.0–26.6.1** 用户在新版 DMG 发布前，请从 `main` 分支下载最新源码并运行 `./Install.command` 本地构建（新版源码构建的 App 最低系统要求已放宽至 `macOS 14.0`）。此版使用本地临时签名，未经 Apple 公证，源码安装详见[源码安装指南](SOURCE_INSTALL.md)。
 
 Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应用程序”或个人“应用程序”（Homebrew 用户可运行 `brew install --cask tigervnc`）。点「打开桌面」即可自动登录。
 
