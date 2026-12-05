@@ -453,7 +453,7 @@
           type: 'select',
           value: savedBuildMirror(),
           options: DEBIAN_MIRROR_OPTIONS,
-          hint: '国内网络推荐选「中科大」或「南京大学」加速；仅影响 Debian 系统与软件包下载（所有文件均严格核验官方 GPG 签名或 SHA-256，所选镜像站会看到本次构建下载请求；Claude 始终从官方源下载）。',
+          hint: '国内网络推荐选「中科大」或「南京大学」加速；仅影响 Debian 系统与软件包下载（所有文件均严格核验官方 GPG 签名或 SHA-256；所选镜像站——选清华/阿里云时系统镜像还包括中科大——会看到本次构建的下载请求，失败自动回退官方源；Claude 始终从官方源下载）。',
         },
         { name: 'proxy_port', label: '下载时用的本机代理端口（可选，国内或开了 Clash/Surge 时推荐填写）', type: 'number', value: savedBuildProxyPort(), min: 1024, max: 65535, required: false, placeholder: '例如 7897 或 7890', hint: '填写你 Mac 上代理软件的 HTTP/混合端口（不要填 SOCKS 端口）。只在准备时用，不影响电脑运行时的网络。' },
       ],

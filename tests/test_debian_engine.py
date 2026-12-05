@@ -827,10 +827,12 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
 
     def test_start_golden_build_validates_and_forwards_mirror_arg(self):
         ctrl = debian_engine.DebianController(self.state_dir, ROOT)
-        for bad in ('USTC', 'https://evil.example', '', True, 123):
-            with self.subTest(bad=bad), self.assertRaises(debian_engine.DebianControllerError) as ctx:
-                ctrl.start_golden_build({'disk_gib': 16, 'mirror': bad})
-            self.assertEqual((ctx.exception.code, ctx.exception.status), ('invalid_mirror', 400))
+        with unittest.mock.patch.object(debian_engine.subprocess, 'Popen', side_effect=AssertionError('must not spawn')):
+            for bad in ('USTC', 'https://evil.example', '', 'ustc ', True, 123, ['ustc'], {'k': 1}):
+                with self.subTest(bad=bad), self.assertRaises(debian_engine.DebianControllerError) as ctx:
+                    ctrl.start_golden_build({'disk_gib': 16, 'mirror': bad})
+                self.assertEqual((ctx.exception.code, ctx.exception.status), ('invalid_mirror', 400))
+        self.assertFalse((self.state_dir / 'debian' / 'golden-build.json').exists())
 
         spawned = []
         class _FakeProc:
@@ -841,14 +843,17 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
             spawned.append(list(argv))
             return _FakeProc()
 
+        staged = self.root / 'staged.tar.xz'
+        staged.write_bytes(b'tar')
         with unittest.mock.patch.object(debian_engine.subprocess, 'Popen', side_effect=fake_popen), \
                 unittest.mock.patch.object(debian_engine, '_reap_process'):
-            res = ctrl.start_golden_build({'disk_gib': 16, 'mirror': 'ustc', 'proxy_port': 7897})
+            res = ctrl.start_golden_build({'disk_gib': 16, 'mirror': 'ustc', 'proxy_port': 7897, 'staged_tar': str(staged)})
         self.assertTrue(res['ok'])
         self.assertIn('--mirror', spawned[0])
         self.assertEqual(spawned[0][spawned[0].index('--mirror') + 1], 'ustc')
+        self.assertIn('--debian-tar-xz', spawned[0])
 
-        # Mark first job failed so we can test official omits --mirror
+        # Remove queued record (fake pid is within 15s grace window) so a second build can start
         (self.state_dir / 'debian' / 'golden-build.json').unlink()
         with unittest.mock.patch.object(debian_engine.subprocess, 'Popen', side_effect=fake_popen), \
                 unittest.mock.patch.object(debian_engine, '_reap_process'):

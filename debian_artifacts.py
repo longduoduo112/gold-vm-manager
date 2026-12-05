@@ -143,13 +143,17 @@ DEBIAN_MIRRORS: MappingProxyType[str, DebianMirrorSpec] = MappingProxyType({
 
 def _assert_mirror_catalog_invariants() -> None:
     for key, spec in DEBIAN_MIRRORS.items():
-        assert key == spec.key and _MIRROR_HOST_RE.fullmatch(spec.apt_host), f'invalid apt_host for {key}'
+        if key != spec.key or not _MIRROR_HOST_RE.fullmatch(spec.apt_host):
+            raise RuntimeError(f'invalid apt_host for {key}')
         if spec.cloud_host is not None:
-            assert _MIRROR_HOST_RE.fullmatch(spec.cloud_host), f'invalid cloud_host for {key}'
-            assert spec.cloud_path_prefix == _CLOUD_IMAGE_MIRROR_PREFIX, f'invalid cloud_path_prefix for {key}'
+            if not _MIRROR_HOST_RE.fullmatch(spec.cloud_host):
+                raise RuntimeError(f'invalid cloud_host for {key}')
+            if spec.cloud_path_prefix != _CLOUD_IMAGE_MIRROR_PREFIX:
+                raise RuntimeError(f'invalid cloud_path_prefix for {key}')
         if spec.cloud_mirror_key is not None:
             target = DEBIAN_MIRRORS[spec.cloud_mirror_key]
-            assert target.cloud_host is not None and target.cloud_path_prefix == _CLOUD_IMAGE_MIRROR_PREFIX
+            if target.cloud_host is None or target.cloud_path_prefix != _CLOUD_IMAGE_MIRROR_PREFIX:
+                raise RuntimeError(f'invalid cloud_mirror_key target for {key}')
 
 
 _assert_mirror_catalog_invariants()
@@ -171,7 +175,8 @@ def debian_cloud_image_candidates(mirror_key: str = 'official') -> tuple[tuple[s
     if spec.cloud_mirror_key is None:
         return (('official', DEBIAN_13_IMAGE),)
     cloud_spec = DEBIAN_MIRRORS[spec.cloud_mirror_key]
-    assert cloud_spec.cloud_host is not None and cloud_spec.cloud_path_prefix is not None
+    if cloud_spec.cloud_host is None or cloud_spec.cloud_path_prefix is None:
+        raise RuntimeError(f'missing cloud mirror config for {cloud_spec.key}')
     mirror_artifact = replace(
         DEBIAN_13_IMAGE,
         url=f'https://{cloud_spec.cloud_host}{cloud_spec.cloud_path_prefix}/{DEBIAN_13_IMAGE.filename}',

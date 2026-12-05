@@ -2,13 +2,13 @@
 
 Give Claude Desktop and Claude Code their own Debian desktop on an Apple Silicon Mac, or create a full macOS VM. Configure proxy access and shared folders per machine. Project folders are read-only by default.
 
-**[Install Gold VM Manager](#install-the-manager-host-mac)** · [Download for macOS (v1.7.6)](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.6/Gold-VM-Manager-1.7.6-arm64.dmg) · [简体中文](README.md)
+**[Install Gold VM Manager](#install-the-manager-host-mac)** · [Download for macOS (v1.7.7)](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.7/Gold-VM-Manager-1.7.7-arm64.dmg) · [简体中文](README.md)
 
 ![v1.7.5 in action: open the linux-1 Debian desktop, type nihao in the terminal and press Space to enter 你好](docs/media/debian-desktop-v1.7.5.gif)
 
 ## Quick start with a Debian desktop
 
-1. Install Gold VM Manager and TigerVNC. Prepare the Debian environment in the manager, then create a lightweight VM.
+1. Install Gold VM Manager and TigerVNC. Prepare the Debian environment in the manager (as of **v1.7.7**, you can pick a verified China mirror—USTC, NJU, SJTU, TUNA, or Aliyun—for faster Debian APT & cloud image downloads with automatic fallback to official Debian and full GPG/SHA-256 verification), then create a lightweight VM.
 2. Import a local Clash YAML profile and start the VM in protected mode. Debian checks the time zone through the proxy and applies it to the guest. You can also start offline.
 3. Click **Open Desktop** to sign in automatically. In Claude Desktop, type `nihao` and press Space to enter 你好. Use **Ctrl + semicolon** or the desktop context menu to switch between Pinyin and English.
 
@@ -32,16 +32,16 @@ First setup uses ordinary networking. After setup, Protected Start restricts out
 | **macOS VM one-click preinstall** | **macOS 26.6.2 or newer** (matches the pinned 26.6.2 restore image) |
 
 1. **Check first:** Apple Silicon, a matching macOS version above, Apple Command Line Tools or Xcode, system Python 3.9+, and system Ruby with Psych. Version 1.5.1 accepts whole-number macOS VM disk sizes from **30 to 1024 GiB**, default 50. For a 30 GiB guest on a single host volume, allow **42 GiB** free when reusing the reviewed IPSW cache, or **62 GiB** for a new download or local import. Small disks leave less room for apps and updates. The previous 1.5.0 release has a 50 GiB minimum and an 82 GiB preflight.
-2. On **macOS 14.0 or newer**, download the [v1.7.6 disk image](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.6/Gold-VM-Manager-1.7.6-arm64.dmg), open it, and copy the app to Applications. If the local service is unavailable after upgrading, let any active jobs finish, restart the Mac, and open the new app.
+2. On **macOS 14.0 or newer**, download the [v1.7.7 disk image](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.7/Gold-VM-Manager-1.7.7-arm64.dmg), open it, and copy the app to Applications. If the local service is unavailable after upgrading, let any active jobs finish, restart the Mac, and open the new app.
 3. This build is ad-hoc signed and has no Apple notarization. For a local source build, see the [source installation guide](SOURCE_INSTALL.md).
 
 Debian desktops require TigerVNC. Install TigerVNC.app in Applications or your personal Applications folder (with Homebrew, run `brew install --cask tigervnc`). Open Desktop signs you in automatically.
 
 ## Download and fill in the YAML (host Mac)
 
-**Using an AI assistant?** Download the [multi-protocol template](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.6/clash.template.yaml), [complete Trojan example](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.6/clash.example.yaml) and [copyable prompt in Chinese](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.6/AI-fill-prompt.txt). Give the assistant the public examples and redacted provider fields. Replace credential placeholders locally, save as `clash.local.yaml`, and paste its absolute path into the Debian VM’s proxy settings. The example uses a documentation-only address.
+**Using an AI assistant?** Download the [multi-protocol template](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.7/clash.template.yaml), [complete Trojan example](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.7/clash.example.yaml) and [copyable prompt in Chinese](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.7/AI-fill-prompt.txt). Give the assistant the public examples and redacted provider fields. Replace credential placeholders locally, save as `clash.local.yaml`, and paste its absolute path into the Debian VM’s proxy settings. The example uses a documentation-only address.
 
-1. **Download.** In **新建 VM 及预装软件** (Create VM and Prepare Apps), click **下载 YAML 填写模板**. Alternatively, open the [template on GitHub](examples/vpn/clash.yaml) and click **Download raw file** at the top right. If the [raw YAML](https://raw.githubusercontent.com/wbw20000/gold-vm-manager/v1.7.6/examples/vpn/clash.yaml) opens as text in your browser, press `⌘S`. Save it **outside the repository** as `clash.local.yaml`, not `.yaml.txt`.
+1. **Download.** In **新建 VM 及预装软件** (Create VM and Prepare Apps), click **下载 YAML 填写模板**. Alternatively, open the [template on GitHub](examples/vpn/clash.yaml) and click **Download raw file** at the top right. If the [raw YAML](https://raw.githubusercontent.com/wbw20000/gold-vm-manager/v1.7.7/examples/vpn/clash.yaml) opens as text in your browser, press `⌘S`. Save it **outside the repository** as `clash.local.yaml`, not `.yaml.txt`.
 2. **Choose a protocol.** Open the file in a plain-text editor. Change `proxies: []` to `proxies:`. Find the block matching your node's protocol and remove the leading `# ` from its configuration lines, keeping the indentation. Leave the other blocks commented. Do not paste a subscription URL into `server`.
 3. **Fill in your provider's values.** For Trojan TLS/TCP, `server` is your node's public address, `port` is its numeric port, `password` is the node password, and `sni` is the provider's TLS hostname. This example shows the structure only; its values cannot connect. For VLESS, TUIC or another protocol, use that protocol's fields instead.
 

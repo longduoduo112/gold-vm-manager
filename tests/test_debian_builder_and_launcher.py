@@ -26,8 +26,10 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -657,22 +659,35 @@ class DebianBuilderFixesTests(unittest.TestCase):
             self.assertEqual(src, 'official')
             self.assertEqual(path.read_bytes(), payload)
             self.assertEqual(len(calls), 2)
+            self.assertTrue(calls[0].startswith('https://mirrors.ustc.edu.cn/'))
+            self.assertEqual(calls[1], tiny_official.url)
 
-            # 2. IncompleteRead on mirror -> falls back to official
-            sdir2 = self.root / 'fb-inc'
-            sdir2.mkdir(mode=0o700)
-            calls.clear()
-            def fake_inc(art, **_kw):
-                calls.append(art.url)
-                if len(calls) == 1:
-                    return _Resp(b'', cl=len(payload), url=art.url, fail_read=http.client.IncompleteRead(b'part'))
-                return _Resp(payload, cl=len(payload), url=art.url)
-            with patch.object(artifacts, 'pinned_urlopen', side_effect=fake_inc):
-                path, src = debian_builder.ensure_debian_base_tar(sdir2, mirror='nju', return_source=True)
-            self.assertEqual(src, 'official')
-            self.assertEqual(len(calls), 2)
+            # 2. Network read failures (IncompleteRead + OSError subclasses + disallowed_redirect) -> fall back to official
+            for idx_err, read_err in enumerate((
+                http.client.IncompleteRead(b'part'),
+                ConnectionResetError(errno.ECONNRESET, 'reset'),
+                TimeoutError(errno.ETIMEDOUT, 'timed out'),
+                ssl.SSLError(1, 'tls eof'),
+                artifacts.DebianArtifactError('disallowed_redirect', 'redirect'),
+            )):
+                with self.subTest(read_err=type(read_err).__name__):
+                    sdir2 = self.root / f'fb-net-{idx_err}'
+                    sdir2.mkdir(mode=0o700)
+                    calls.clear()
+                    def fake_net(art, _err=read_err, **_kw):
+                        calls.append(art.url)
+                        if len(calls) == 1:
+                            if isinstance(_err, artifacts.DebianArtifactError):
+                                raise _err
+                            return _Resp(b'', cl=len(payload), url=art.url, fail_read=_err)
+                        return _Resp(payload, cl=len(payload), url=art.url)
+                    with patch.object(artifacts, 'pinned_urlopen', side_effect=fake_net):
+                        path, src = debian_builder.ensure_debian_base_tar(sdir2, mirror='nju', return_source=True)
+                    self.assertEqual(src, 'official')
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(list(artifacts.cache_dir(sdir2).glob('*.part')), [])
 
-            # 3. Bad Content-Length on mirror -> skips body read and falls back
+            # 3. Bad Content-Length on mirror -> skips body read and falls back; missing CL streams & verifies SHA
             sdir3 = self.root / 'fb-cl'
             sdir3.mkdir(mode=0o700)
             bad_cl_resp = _Resp(b'<html>not found</html>', cl=22, url='https://mirrors.ustc.edu.cn/debian-cdimage/x')
@@ -681,7 +696,7 @@ class DebianBuilderFixesTests(unittest.TestCase):
                 calls.append(art.url)
                 if len(calls) == 1:
                     return bad_cl_resp
-                return _Resp(payload, cl=len(payload), url=art.url)
+                return _Resp(payload, cl=None, url=art.url)
             with patch.object(artifacts, 'pinned_urlopen', side_effect=fake_cl):
                 path, src = debian_builder.ensure_debian_base_tar(sdir3, mirror='ustc', return_source=True)
             self.assertEqual(bad_cl_resp.read_calls, 0)
@@ -701,71 +716,158 @@ class DebianBuilderFixesTests(unittest.TestCase):
             self.assertEqual(src, 'official')
             self.assertEqual(list(artifacts.cache_dir(sdir4).glob('*.part')), [])
 
-            # 5. Cancelled mid-download on mirror -> stops immediately, never calls 2nd candidate
+            # 5. Cancelled mid-download on mirror -> stops immediately, cleans .part, never calls 2nd candidate
             sdir5 = self.root / 'fb-cancel'
             sdir5.mkdir(mode=0o700)
             calls.clear()
-            n = {'c': 0}
-            def cancel_mid():
-                n['c'] += 1
-                return n['c'] >= 4
+            flag = {'cancel': False}
+            class _CancelAfterFirstRead(_Resp):
+                def read(self, n):
+                    data = super().read(n)
+                    flag['cancel'] = True
+                    return data
             def fake_cancel(art, **_kw):
                 calls.append(art.url)
-                return _Resp(payload, cl=len(payload), url=art.url)
+                return _CancelAfterFirstRead(payload, cl=len(payload), url=art.url)
             with patch.object(artifacts, 'pinned_urlopen', side_effect=fake_cancel):
                 with self.assertRaises(artifacts.DebianArtifactError) as ctx:
-                    debian_builder.ensure_debian_base_tar(sdir5, mirror='ustc', cancel_check=cancel_mid)
+                    debian_builder.ensure_debian_base_tar(sdir5, mirror='ustc', cancel_check=lambda: flag['cancel'])
             self.assertEqual(ctx.exception.code, 'golden_build_cancelled')
             self.assertEqual(len(calls), 1)
+            self.assertEqual(list(artifacts.cache_dir(sdir5).glob('*.part')), [])
 
-            # 6. Disk write ENOSPC -> aborts immediately as debian_disk_write_failed, never falls back
+            # 6. Disk write / fsync ENOSPC -> aborts immediately as debian_disk_write_failed, cleans .part, never falls back
             sdir6 = self.root / 'fb-enospc'
             sdir6.mkdir(mode=0o700)
+            (sdir6 / 'debian').mkdir(mode=0o700)
+            (sdir6 / 'debian' / 'cache').mkdir(mode=0o700)
             calls.clear()
-            class _FailWrite:
-                def __enter__(self): return self
-                def __exit__(self, *a): return False
-                def write(self, _b): raise OSError(errno.ENOSPC, 'No space left on device')
             with patch.object(artifacts, 'pinned_urlopen', side_effect=lambda art, **_kw: (calls.append(art.url) or _Resp(payload, cl=len(payload), url=art.url))), \
-                    patch.object(Path, 'open', return_value=_FailWrite()):
+                    patch.object(debian_builder.os, 'fsync', side_effect=OSError(errno.ENOSPC, 'No space left on device')):
                 with self.assertRaises(artifacts.DebianArtifactError) as ctx:
                     debian_builder.ensure_debian_base_tar(sdir6, mirror='ustc')
             self.assertEqual(ctx.exception.code, 'debian_disk_write_failed')
             self.assertEqual(len(calls), 1)
+            self.assertEqual(list(artifacts.cache_dir(sdir6).glob('*.part')), [])
 
-    def test_builder_script_mirror_priority_direct_restore_and_official_unchanged(self):
+            # 7. Both candidates fail -> aggregated debian_download_failed
+            sdir7 = self.root / 'fb-allfail'
+            sdir7.mkdir(mode=0o700)
+            with patch.object(artifacts, 'pinned_urlopen', side_effect=lambda art, **_kw: (_ for _ in ()).throw(urllib.error.HTTPError(art.url, 404, 'Not Found', {}, None))):
+                with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                    debian_builder.ensure_debian_base_tar(sdir7, mirror='ustc')
+            self.assertEqual(ctx.exception.code, 'debian_download_failed')
+            self.assertIn('ustc:http_404', str(ctx.exception))
+            self.assertIn('official:http_404', str(ctx.exception))
+
+    def test_pinned_redirect_handler_enforces_mirror_cloud_hosts(self):
+        import urllib.request
+        for key, spec in artifacts.DEBIAN_MIRRORS.items():
+            if spec.cloud_host is None:
+                continue
+            handler = artifacts._PinnedHTTPSRedirectHandler((spec.cloud_host,))
+            req = urllib.request.Request(f'https://{spec.cloud_host}/a')
+            # Same-host HTTPS redirect allowed
+            same = handler.redirect_request(req, None, 302, 'Found', {}, f'https://{spec.cloud_host}/b')
+            self.assertEqual(same.full_url, f'https://{spec.cloud_host}/b')
+            # Cross-host HTTPS redirect rejected
+            with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+                handler.redirect_request(req, None, 302, 'Found', {}, 'https://evil.example/b')
+            self.assertEqual(ctx.exception.code, 'disallowed_redirect')
+
+    def test_builder_script_mirror_priority_direct_restore_bash_syntax_and_self_check(self):
+        official_default = debian_builder._build_builder_script(proxy_port=7897)
         official = debian_builder._build_builder_script(proxy_port=7897, mirror='official', mirror_direct=False)
+        self.assertEqual(official_default, official)
         self.assertNotIn('/root/.gold-apt-mirrors.orig', official)
         self.assertNotIn('79gold-mirror-direct', official)
         self.assertNotIn('priority:1', official)
         self.assertIn('Acquire::Retries "5";', official)
+        for k, spec in artifacts.DEBIAN_MIRRORS.items():
+            if k != 'official':
+                self.assertNotIn(spec.apt_host, official)
+
+        # Every mirror x mirror_direct combination must pass real bash -n syntax check
+        for key, spec in artifacts.DEBIAN_MIRRORS.items():
+            for direct in (False, True):
+                script = debian_builder._build_builder_script(proxy_port=7897, mirror=key, mirror_direct=direct)
+                check = subprocess.run(['/bin/bash', '-n'], input=script, text=True, capture_output=True, timeout=10)
+                self.assertEqual(check.returncode, 0, f'bash -n failed for {key} direct={direct}: {check.stderr}')
+                if key != 'official':
+                    self.assertIn(f"https://{spec.apt_host}/debian\\tpriority:1\\nhttps://deb.debian.org/debian\\tpriority:2", script)
+                    self.assertIn(f"https://{spec.apt_host}/debian-security\\tpriority:1\\nhttps://deb.debian.org/debian-security\\tpriority:2", script)
+                    if direct:
+                        self.assertIn(f'getent ahostsv4 {spec.apt_host}', script)
+                        self.assertIn(f'Acquire::https::Proxy::{spec.apt_host} "DIRECT";', script)
+                    else:
+                        self.assertNotIn('Acquire::https::Proxy::', script)
 
         ustc_direct = debian_builder._build_builder_script(proxy_port=7897, mirror='ustc', mirror_direct=True)
         self.assertIn('/root/.gold-apt-mirrors.orig', ustc_direct)
-        self.assertIn("https://mirrors.ustc.edu.cn/debian\\tpriority:1\\nhttps://deb.debian.org/debian\\tpriority:2", ustc_direct)
-        self.assertIn("https://mirrors.ustc.edu.cn/debian-security\\tpriority:1\\nhttps://deb.debian.org/debian-security\\tpriority:2", ustc_direct)
-        self.assertIn('getent ahostsv4 mirrors.ustc.edu.cn', ustc_direct)
-        self.assertIn('Acquire::https::Proxy::mirrors.ustc.edu.cn "DIRECT";', ustc_direct)
         self.assertIn('export no_proxy="127.0.0.1,localhost"', ustc_direct)
-        self.assertIn('rm -f /etc/apt/apt.conf.d/79gold-mirror-direct', ustc_direct)
-        self.assertIn('Acquire::Retries "2";', ustc_direct)
+        self.assertIn('dpkg --configure -a || true', ustc_direct)
+        self.assertIn('cmp -s "/root/.gold-apt-mirrors.orig/$_f" "/etc/apt/mirrors/$_f"', ustc_direct)
         self.assertLess(ustc_direct.rindex('restore_official_mirrors'), ustc_direct.index('apt-get clean'))
         self.assertLess(ustc_direct.rindex('restore_official_mirrors'), ustc_direct.index('rm -rf /home/golduser/.cache /tmp/*'))
-        self.assertLess(ustc_direct.index("grep -q 'deb.debian.org' /etc/apt/mirrors/debian.list"), ustc_direct.index('BUILD_OK'))
+        self.assertLess(ustc_direct.index('ERROR: apt mirror residue detected'), ustc_direct.index('BUILD_OK'))
         self.assertIn('URIs: https://downloads.claude.ai/claude-desktop/apt/stable', ustc_direct)
         self.assertIn('https://claude.ai/install.sh', ustc_direct)
 
-        ustc_proxied = debian_builder._build_builder_script(proxy_port=7897, mirror='ustc', mirror_direct=False)
-        self.assertNotIn('Acquire::https::Proxy::', ustc_proxied)
-        self.assertIn('mirrors.ustc.edu.cn', ustc_proxied)
+        # Real bash execution proof of residue self-check under set -euo pipefail (O20261205-08 P1-1)
+        all_re = '|'.join(spec.apt_host.replace('.', r'\.') for k, spec in artifacts.DEBIAN_MIRRORS.items() if k != 'official')
+        apt_dir = self.root / 'fake-apt'
+        (apt_dir / 'mirrors').mkdir(parents=True)
+        (apt_dir / 'apt.conf.d').mkdir(parents=True)
+        check_cmd = (
+            f"set -euo pipefail; MIRROR_ACTIVE=1; "
+            f"if [ -e '{apt_dir}/apt.conf.d/79gold-mirror-direct' ] || grep -rqE '{all_re}' '{apt_dir}' "
+            f"|| ( [ \"$MIRROR_ACTIVE\" -eq 1 ] && ( ! grep -q 'deb.debian.org' '{apt_dir}/mirrors/debian.list' "
+            f"|| ! grep -q 'deb.debian.org' '{apt_dir}/mirrors/debian-security.list' ) ); then exit 1; fi"
+        )
+        # Clean state -> exit 0
+        (apt_dir / 'mirrors' / 'debian.list').write_text('https://deb.debian.org/debian\n', encoding='utf-8')
+        (apt_dir / 'mirrors' / 'debian-security.list').write_text('https://deb.debian.org/debian-security\n', encoding='utf-8')
+        self.assertEqual(subprocess.run(['/bin/bash', '-c', check_cmd], capture_output=True).returncode, 0)
+        # Mirror residue in debian.list -> exit 1
+        (apt_dir / 'mirrors' / 'debian.list').write_text('https://mirrors.ustc.edu.cn/debian\n', encoding='utf-8')
+        self.assertNotEqual(subprocess.run(['/bin/bash', '-c', check_cmd], capture_output=True).returncode, 0)
+        # Missing deb.debian.org in debian-security.list -> exit 1
+        (apt_dir / 'mirrors' / 'debian.list').write_text('https://deb.debian.org/debian\n', encoding='utf-8')
+        (apt_dir / 'mirrors' / 'debian-security.list').write_text('https://other.example/sec\n', encoding='utf-8')
+        self.assertNotEqual(subprocess.run(['/bin/bash', '-c', check_cmd], capture_output=True).returncode, 0)
+        # Leftover 79gold-mirror-direct file -> exit 1
+        (apt_dir / 'mirrors' / 'debian-security.list').write_text('https://deb.debian.org/debian-security\n', encoding='utf-8')
+        (apt_dir / 'apt.conf.d' / '79gold-mirror-direct').write_text('DIRECT\n', encoding='utf-8')
+        self.assertNotEqual(subprocess.run(['/bin/bash', '-c', check_cmd], capture_output=True).returncode, 0)
 
-    def test_ensure_debian_gvproxy_avoids_shutil_copyfile_fcopyfile_quarantine_rewrite(self):
+    def test_ensure_debian_gvproxy_stream_copy_behavior_and_no_fcopyfile(self):
         src_text = (ROOT / 'debian_artifacts.py').read_text(encoding='utf-8')
         fn_start = src_text.index('def ensure_debian_gvproxy(')
         fn_end = src_text.index('def ensure_mihomo_linux(')
         fn_body = src_text[fn_start:fn_end]
         self.assertIn('shutil.copyfileobj(', fn_body)
-        self.assertNotIn('shutil.copyfile(', fn_body)
+        for forbidden in ('shutil.copyfile(', 'shutil.copy(', 'shutil.copy2('):
+            self.assertNotIn(forbidden, fn_body)
+
+        # Behavioral test on darwin: forbid copyfile/copy/copy2, assert fsync + propagate + byte equality
+        src_bin = self.root / 'src-gvproxy'
+        src_bin.write_bytes(b'GVPROXY-BINARY-BYTES-12345')
+        propagated = []
+        with patch.object(artifacts.sys, 'platform', 'darwin'), \
+                patch.object(artifacts, 'locate_gvproxy', return_value=src_bin), \
+                patch.object(artifacts.shutil, 'copyfile', side_effect=AssertionError('must not use copyfile')), \
+                patch.object(artifacts.shutil, 'copy2', side_effect=AssertionError('must not use copy2')), \
+                patch.object(artifacts.shutil, 'copy', side_effect=AssertionError('must not use copy')), \
+                patch.object(artifacts.quarantine_policy, 'read', return_value=b'0083;1;GoldVMManager;uuid'), \
+                patch.object(artifacts.quarantine_policy, 'propagate', side_effect=lambda s, t: propagated.append((s, t))), \
+                patch.object(artifacts.host_tools, 'verify_gvproxy'), \
+                patch.object(artifacts.os, 'fsync', wraps=os.fsync) as mock_fsync:
+            out = artifacts.ensure_debian_gvproxy(self.state_dir / 'gv-behav', allow_download=False)
+        self.assertEqual(out.read_bytes(), b'GVPROXY-BINARY-BYTES-12345')
+        self.assertEqual(len(propagated), 1)
+        self.assertEqual(propagated[0][0], src_bin)
+        self.assertNotEqual(propagated[0][1], src_bin)
+        self.assertGreaterEqual(mock_fsync.call_count, 1)
 
 
 class DebianLauncherFixesTests(unittest.TestCase):

@@ -26,6 +26,7 @@ import selectors
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -428,8 +429,11 @@ def _short_download_error(exc: Exception) -> str:
     code = getattr(exc, 'code', None)
     if isinstance(code, int):
         return f'http_{code}'
-    if isinstance(exc, TimeoutError) or isinstance(exc, socket.timeout):
+    reason = getattr(exc, 'reason', None)
+    if isinstance(exc, (TimeoutError, socket.timeout)) or isinstance(reason, (TimeoutError, socket.timeout)):
         return 'timeout'
+    if isinstance(exc, ssl.SSLError) or isinstance(reason, ssl.SSLError):
+        return 'tls'
     return type(exc).__name__
 
 
@@ -502,10 +506,13 @@ def ensure_debian_base_tar(
                 last_total = 0
                 slow_since: float | None = None
                 slow_bytes = 0
+                read_fn = getattr(resp, 'read1', None)
+                if not callable(read_fn):
+                    read_fn = resp.read
                 while True:
                     if callable(cancel_check) and cancel_check():
                         raise artifacts.DebianArtifactError('golden_build_cancelled', 'Debian 13 母镜像构建已取消')
-                    chunk = resp.read(512 * 1024)
+                    chunk = read_fn(64 * 1024)
                     if not chunk:
                         break
                     total += len(chunk)
@@ -601,7 +608,6 @@ def _build_builder_script(
         f"  {' '.join(artifacts.PINYIN_PACKAGES)} chromium xdg-utils fonts-liberation fonts-dejavu-core fonts-noto-cjk \\\n"
         "  libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libgbm1 libasound2t64 libgtk-3-0"
     )
-    apt_retries = '5' if mirror_key == 'official' else '2'
     mirror_setup = ''
     mirror_restore = ''
     mirror_verify = ''
@@ -613,7 +619,7 @@ def _build_builder_script(
     if mirror_key != 'official':
         mirror_host = artifacts.DEBIAN_MIRRORS[mirror_key].apt_host
         all_mirror_hosts_re = '|'.join(
-            re.escape(spec.apt_host)
+            spec.apt_host.replace('.', r'\.')
             for k, spec in artifacts.DEBIAN_MIRRORS.items()
             if k != 'official'
         )
@@ -630,9 +636,7 @@ def _build_builder_script(
                 'fi\n'
             )
         mirror_setup = (
-            'mkdir -p /root/.gold-apt-mirrors.orig\n'
-            'cp -a /etc/apt/mirrors/debian.list /root/.gold-apt-mirrors.orig/debian.list\n'
-            'cp -a /etc/apt/mirrors/debian-security.list /root/.gold-apt-mirrors.orig/debian-security.list\n'
+            'MIRROR_ACTIVE=0\n'
             'restore_official_mirrors() {\n'
             '  if [ -f /root/.gold-apt-mirrors.orig/debian.list ]; then\n'
             '    cp -f /root/.gold-apt-mirrors.orig/debian.list /etc/apt/mirrors/debian.list\n'
@@ -642,16 +646,31 @@ def _build_builder_script(
             '  fi\n'
             '  rm -f /etc/apt/apt.conf.d/79gold-mirror-direct\n'
             '}\n'
-            f"printf 'https://{mirror_host}/debian\\tpriority:1\\nhttps://deb.debian.org/debian\\tpriority:2\\n' > /etc/apt/mirrors/debian.list\n"
-            f"printf 'https://{mirror_host}/debian-security\\tpriority:1\\nhttps://deb.debian.org/debian-security\\tpriority:2\\n' > /etc/apt/mirrors/debian-security.list\n"
-            f'{direct_block}\n'
+            'if [ -f /etc/apt/mirrors/debian.list ] && [ -f /etc/apt/mirrors/debian-security.list ] && grep -q "mirror+file:/etc/apt/mirrors/debian.list" /etc/apt/sources.list.d/debian.sources 2>/dev/null; then\n'
+            '  mkdir -p /root/.gold-apt-mirrors.orig\n'
+            '  cp -a /etc/apt/mirrors/debian.list /root/.gold-apt-mirrors.orig/debian.list\n'
+            '  cp -a /etc/apt/mirrors/debian-security.list /root/.gold-apt-mirrors.orig/debian-security.list\n'
+            f"  printf 'https://{mirror_host}/debian\\tpriority:1\\nhttps://deb.debian.org/debian\\tpriority:2\\n' > /etc/apt/mirrors/debian.list\n"
+            f"  printf 'https://{mirror_host}/debian-security\\tpriority:1\\nhttps://deb.debian.org/debian-security\\tpriority:2\\n' > /etc/apt/mirrors/debian-security.list\n"
+            '  MIRROR_ACTIVE=1\n'
+            f'{direct_block}'
+            'else\n'
+            '  echo "WARNING: /etc/apt/mirrors/*.list unavailable; continuing with official Debian mirrors" >&2\n'
+            'fi\n\n'
         )
         gui_install_block = (
-            'if ! (apt-get update -y && install_packages --no-install-recommends \\\n'
+            'if [ "$MIRROR_ACTIVE" -eq 1 ]; then\n'
+            '  if ! (apt-get -o Acquire::Retries=2 update -y && install_packages -o Acquire::Retries=2 --no-install-recommends \\\n'
             f'{gui_pkgs}); then\n'
-            '  echo "Mirror APT failed, falling back to official Debian mirrors" >&2\n'
-            '  restore_official_mirrors\n'
-            '  rm -rf /var/lib/apt/lists/*\n'
+            '    echo "Mirror APT failed, falling back to official Debian mirrors" >&2\n'
+            '    restore_official_mirrors\n'
+            '    dpkg --configure -a || true\n'
+            '    rm -rf /var/lib/apt/lists/*\n'
+            '    apt-get update -y\n'
+            '    install_packages --no-install-recommends \\\n'
+            f'{gui_pkgs}\n'
+            '  fi\n'
+            'else\n'
             '  apt-get update -y\n'
             '  install_packages --no-install-recommends \\\n'
             f'{gui_pkgs}\n'
@@ -659,10 +678,21 @@ def _build_builder_script(
         )
         mirror_restore = (
             'restore_official_mirrors\n'
+            'if [ "$MIRROR_ACTIVE" -eq 1 ]; then\n'
+            '  for _f in debian.list debian-security.list; do\n'
+            '    if ! cmp -s "/root/.gold-apt-mirrors.orig/$_f" "/etc/apt/mirrors/$_f"; then\n'
+            '      echo "ERROR: $_f not restored to official mirror" >&2\n'
+            '      exit 1\n'
+            '    fi\n'
+            '  done\n'
+            'fi\n'
             'rm -rf /root/.gold-apt-mirrors.orig\n'
         )
         mirror_verify = (
-            f"grep -q 'deb.debian.org' /etc/apt/mirrors/debian.list && ! grep -rqE '{all_mirror_hosts_re}' /etc/apt/\n"
+            f"if [ -e /etc/apt/apt.conf.d/79gold-mirror-direct ] || grep -rqE '{all_mirror_hosts_re}' /etc/apt/ || ( [ \"$MIRROR_ACTIVE\" -eq 1 ] && ( ! grep -q 'deb.debian.org' /etc/apt/mirrors/debian.list || ! grep -q 'deb.debian.org' /etc/apt/mirrors/debian-security.list ) ); then\n"
+            '  echo "ERROR: apt mirror residue detected" >&2\n'
+            '  exit 1\n'
+            'fi\n'
         )
     return f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -679,7 +709,7 @@ if [ -f /etc/apt/sources.list.d/debian.sources ]; then
   sed -i 's/ trixie-backports//g' /etc/apt/sources.list.d/debian.sources
 fi
 cat <<'APTCFG' > /etc/apt/apt.conf.d/80gold-retries
-Acquire::Retries "{apt_retries}";
+Acquire::Retries "5";
 Acquire::http::Timeout "30";
 Acquire::https::Timeout "30";
 Acquire::ForceIPv4 "true";
@@ -902,7 +932,8 @@ def build_golden_template(
             cancel_check=is_cancelled,
             return_source=True,
         )
-        assert isinstance(tar_result, tuple)
+        if not isinstance(tar_result, tuple):
+            raise RuntimeError('expected (path, source) tuple from ensure_debian_base_tar')
         tar_path, cloud_source = tar_result
         _check_cancelled()
 

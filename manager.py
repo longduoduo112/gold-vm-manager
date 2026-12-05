@@ -38,7 +38,7 @@ import debian_engine
 import debian_registry as dreg
 
 APP = 'gold-vm-manager'
-VERSION = '1.7.6'
+VERSION = '1.7.7'
 VPN_VALIDATE_PATH = '/api/preinstall/vpn/validate'
 # Cover JSON escaping for the 256 KiB input limit without raising other routes' caps.
 VPN_VALIDATE_MAX_WIRE = 6 * 256 * 1024 + 16384
