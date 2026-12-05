@@ -574,10 +574,23 @@ def _reuse(spec, root, root_fd, budget):
         try:
             _directory(os.fstat(directory_fd))
             entries = os.listdir(directory_fd)
-            if 'accepted.json' not in entries:
+            if 'accepted.json' not in entries or 'receipt.json' not in entries:
                 continue  # Never infer acceptance from existing bytes or partial receipts.
-            data = _read_json(directory_fd, 'receipt.json')
-            accepted = _read_json(directory_fd, 'accepted.json')
+            try:
+                data = _read_json(directory_fd, 'receipt.json')
+                accepted = _read_json(directory_fd, 'accepted.json')
+            except ArtifactError as error:
+                if error.code in ('unsafe-file', 'unsafe-file-mode', 'file-changed'):
+                    raise
+                continue  # Damaged/truncated receipt from an interrupted write; skip.
+            except ValueError:
+                continue  # Corrupt JSON in cache metadata; skip.
+            if (not isinstance(data, dict) or not isinstance(accepted, dict)
+                    or data.get('spec_sha256') != spec.spec_sha256
+                    or accepted.get('spec_sha256') != spec.spec_sha256):
+                continue  # Old-version pin or mismatched spec; do not block upgrades.
+            if spec.filename not in entries:
+                continue  # Damaged entry missing artifact file; skip.
             fd = _file_at(directory_fd, spec.filename)
             _lock(fd)
             info = _same_file(directory_fd, spec.filename, fd)
@@ -602,10 +615,11 @@ def _reuse(spec, root, root_fd, budget):
 def cached(spec_key, private_cache_root):
     """Whether acquire() would find an accepted copy of this pinned artifact in the cache.
 
-    A hint for the interface only. It looks at the first accepted entry, the
-    one reuse would pick, and checks its records against the file's current
-    identity and size exactly as reuse does. Nothing is hashed, locked or
-    created here; acquire() still verifies the whole file before any use.
+    A hint for the interface only. It looks at the first accepted entry for the
+    current pin, the one reuse would pick, skipping older pin versions and
+    damaged entries, and checks its records against the file's current identity
+    and size exactly as reuse does. Nothing is hashed, locked or created here;
+    acquire() still verifies the whole file before any use.
     """
     spec = _spec(spec_key)
     root_fd = directory_fd = None
@@ -617,16 +631,33 @@ def cached(spec_key, private_cache_root):
             if re.fullmatch(re.escape(spec.key) + r'-[0-9a-f]{32}', name) is None:
                 continue
             directory_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
-            _directory(os.fstat(directory_fd))
-            if 'accepted.json' in os.listdir(directory_fd):
-                data = _read_json(directory_fd, 'receipt.json')
-                accepted = _read_json(directory_fd, 'accepted.json')
+            try:
+                _directory(os.fstat(directory_fd))
+                entries = os.listdir(directory_fd)
+                if 'accepted.json' not in entries or 'receipt.json' not in entries:
+                    continue
+                try:
+                    data = _read_json(directory_fd, 'receipt.json')
+                    accepted = _read_json(directory_fd, 'accepted.json')
+                except ArtifactError as error:
+                    if error.code in ('unsafe-file', 'unsafe-file-mode', 'file-changed'):
+                        return False
+                    continue
+                except ValueError:
+                    continue
+                if (not isinstance(data, dict) or not isinstance(accepted, dict)
+                        or data.get('spec_sha256') != spec.spec_sha256
+                        or accepted.get('spec_sha256') != spec.spec_sha256):
+                    continue
+                if spec.filename not in entries:
+                    continue
                 info = os.stat(spec.filename, dir_fd=directory_fd, follow_symlinks=False)
                 _regular(info, True)
                 _recorded(spec, root / name, name, info, data, accepted)
                 return info.st_size == spec.size_bytes
-            os.close(directory_fd)
-            directory_fd = None
+            finally:
+                os.close(directory_fd)
+                directory_fd = None
         return False
     except Exception:
         return False

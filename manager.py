@@ -33,7 +33,9 @@ import setup_profile
 import oneclick
 import vpn_store
 import github_star
+import debian_artifacts as dart
 import debian_engine
+import debian_registry as dreg
 
 APP = 'gold-vm-manager'
 VERSION = '1.7.5'
@@ -159,6 +161,7 @@ class Controller:
         private_dir(STATE_DIR)
         private_dir(STATE_DIR / 'logs')
         self.lock = threading.RLock()
+        self.events_lock = threading.Lock()
         self.operations = {}
         self.errors = {}
         self.events = deque(maxlen=80)
@@ -392,14 +395,18 @@ class Controller:
 
     def event(self, vm, action, message, level='info'):
         item = {'time': now(), 'vm': vm, 'action': action, 'message': message, 'level': level}
-        with self.lock:
+        with self.events_lock:
             self.events.appendleft(item)
             path = STATE_DIR / 'events.jsonl'
-            if path.is_symlink():
-                raise AppError('审计日志不能是符号链接', 'unsafe_state', 500)
-            fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-            with os.fdopen(fd, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(item, ensure_ascii=False) + '\n')
+            try:
+                if path.is_symlink():
+                    print('[gold-vm-manager] Refusing symlinked events.jsonl', file=sys.stderr, flush=True)
+                    return
+                fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+                with os.fdopen(fd, 'a', encoding='utf-8') as f:
+                    f.write(json.dumps(item, ensure_ascii=False) + '\n')
+            except OSError as exc:
+                print(f'[gold-vm-manager] Failed to append events.jsonl: {type(exc).__name__}', file=sys.stderr, flush=True)
 
     def _runtime(self, vm):
         base = self._vm(vm)
@@ -605,8 +612,21 @@ class Controller:
     def state(self):
         inventory = self.inventory()
         build = self.build_status()
-        if build and build.get('mode') == 'preinstall':
-            build = {k: v for k, v in build.items() if k in PREINSTALL_PHASE_FIELDS}
+        if build:
+            build_active = lifecycle.is_active(build)
+            build_terminal = bool(
+                not build_active
+                and not lifecycle.waiting_for_vpn(build)
+                and build.get('phase') in (*lifecycle.TERMINAL, 'completed', 'archived', 'published')
+            )
+            if build.get('mode') == 'preinstall':
+                build = {k: v for k, v in build.items() if k in PREINSTALL_PHASE_FIELDS}
+            else:
+                build = dict(build)
+            build['active'] = build_active
+            build['terminal'] = build_terminal
+        with self.events_lock:
+            events_snapshot = list(self.events)
         vms = []
         with self.lock:
             for child_vm, process in list(self.children.items()):
@@ -668,7 +688,7 @@ class Controller:
                         pause_supported = False
                         protected_ready = False
                 pending = vm_state in ('running', 'suspended') and effective_shares(desired) != effective_shares(active)
-                latest = next((e for e in self.events if e['vm'] == vm), None)
+                latest = next((e for e in events_snapshot if e['vm'] == vm), None)
                 capacity = self._disk_capacity(vm, base, item, environment, settings, config_pin)
                 vms.append({
                     'id': vm, 'name': vm, 'state': vm_state,
@@ -700,7 +720,7 @@ class Controller:
             return {'ok': True, 'app': {'name': 'Gold VM Manager', 'version': VERSION},
                     'host': {'cpu_count': os.cpu_count(), 'memory_gib': memory,
                              'free_disk_gib': round(usage.f_bavail * usage.f_frsize / (1024 ** 3), 1)},
-                    'vms': vms, 'events': list(self.events), 'build_job': build,
+                    'vms': vms, 'events': events_snapshot, 'build_job': build,
                     'capabilities': {'native_picker': True, 'create_vm': True, 'rebuild_vm': True, 'offline_validate': True, 'preinstall': True, 'debian_vz': True}}
 
     def _debian_call(self, fn, *args, **kwargs):
@@ -708,6 +728,10 @@ class Controller:
             return fn(*args, **kwargs)
         except debian_engine.DebianControllerError as exc:
             raise AppError(str(exc), exc.code, exc.status) from None
+        except dreg.DebianRegistryError as exc:
+            raise AppError(str(exc), exc.code, exc.status) from None
+        except dart.DebianArtifactError as exc:
+            raise AppError(str(exc), exc.code, 409) from None
 
     def debian_state(self):
         return self._debian_call(self.debian.state)
@@ -717,6 +741,9 @@ class Controller:
 
     def debian_build_golden(self, payload):
         return self._debian_call(self.debian.start_golden_build, payload)
+
+    def debian_cancel_golden(self, payload):
+        return self._debian_call(self.debian.cancel_golden_build, payload)
 
     def debian_create(self, payload):
         return self._debian_call(self.debian.create_vm, payload, existing_other_names=set(self.bases()))
@@ -797,7 +824,7 @@ class Controller:
             validated = shares_lib.validate_shares([share])[0]
         except (ValueError, RuntimeError, OSError) as error:
             raise AppError(str(error), 'invalid_shares') from None
-        r = self._run(['/usr/bin/open', validated['path']])
+        r = self._run(['/usr/bin/open', '-R', validated['path']])
         if r.returncode:
             raise AppError('无法在 Finder 中打开目录', 'reveal_failed')
         return {'ok': True}
@@ -956,7 +983,7 @@ class Controller:
             if launch_ack:
                 self._refresh_runtime(vm)
             if action in ('start', 'recovery-start'):
-                logfile = STATE_DIR / 'logs' / (vm + '-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '.log')
+                logfile = STATE_DIR / 'logs' / (vm + '-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6] + '.log')
                 if logfile.is_symlink():
                     raise AppError('启动日志路径异常', 'unsafe_log', 500)
                 with logfile.open('x', encoding='utf-8') as log:
@@ -990,7 +1017,10 @@ class Controller:
                     time.sleep(0.3)
                 raise AppError('VM 启动仍未确认；不会自动重试或重复启动，请刷新状态', 'startup_unconfirmed', 504)
             elif action == 'pause':
-                r = self._run([str(TART), 'suspend', vm])
+                tool = self._inventory_tart()
+                if tool is None:
+                    raise AppError('Tart 工具未就绪；未发送暂停请求', 'tart_unavailable', 409)
+                r = self._run([str(tool), 'suspend', vm])
                 if r.returncode:
                     raise AppError('暂停请求失败，没有自动强制停止', 'suspend_failed', 500)
                 deadline = time.monotonic() + 45
@@ -1062,6 +1092,10 @@ class Handler(BaseHTTPRequestHandler):
     server_version = 'GoldVMManager/1.0'
     protocol_version = 'HTTP/1.1'
 
+    def setup(self):
+        self.request.settimeout(15)
+        super().setup()
+
     def log_message(self, fmt, *args):
         # Do not log URLs, tokens, user paths or HTTP headers.
         return
@@ -1104,7 +1138,20 @@ class Handler(BaseHTTPRequestHandler):
             path = parsed.path
             self._guard(authenticated=path.startswith('/api/') and path != '/api/health')
             if path == '/api/health':
-                self._json(200, {'ok': True, 'app': APP, 'version': VERSION, 'instance': self.server.instance})
+                self._json(200, {
+                    'ok': True,
+                    'app': APP,
+                    'version': VERSION,
+                    'instance': self.server.instance,
+                    'capabilities': {
+                        'native_picker': True,
+                        'create_vm': True,
+                        'rebuild_vm': True,
+                        'offline_validate': True,
+                        'preinstall': True,
+                        'debian_vz': True,
+                    },
+                })
             elif path == '/api/state':
                 self._json(200, self.server.controller.state())
             elif path == '/api/project-star':
@@ -1183,6 +1230,8 @@ class Handler(BaseHTTPRequestHandler):
                 value = self.server.controller.debian_prepare_golden(payload)
             elif path == '/api/debian/golden/build':
                 value = self.server.controller.debian_build_golden(payload)
+            elif path == '/api/debian/golden/cancel':
+                value = self.server.controller.debian_cancel_golden(payload)
             elif path == '/api/debian/vms/create':
                 value = self.server.controller.debian_create(payload)
             elif path.startswith('/api/debian/vms/'):

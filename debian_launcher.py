@@ -15,16 +15,19 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from typing import Iterable
 
 import debian_artifacts as artifacts
 import debian_policy
@@ -37,6 +40,218 @@ HOST_IP = '192.168.127.254'
 GATEWAY_MAC = '5a:94:ef:e4:0c:dd'
 GUEST_VNC_PORT = 5901
 GUEST_MIHOMO_PORT = 7890
+
+RUN_LOCK_MAX_ATTEMPTS = 20
+RUN_LOCK_RETRY_DELAY = 0.1
+ACPI_RETRY_INTERVAL_SECONDS = 20.0
+ACPI_MAX_RETRIES = 5
+MAX_FRAMES_PER_POLL = 64
+STATUS_FLUSH_INTERVAL_SECONDS = 10.0
+IME_WAIT_MAX_SECONDS = 300
+_TZ_RE = re.compile(r'^[A-Za-z0-9_+/-]{1,64}$')
+
+
+class LauncherError(RuntimeError):
+    """Fail-closed launcher error carrying a stable machine-readable error_type."""
+
+    def __init__(self, error_type: str, message: str) -> None:
+        super().__init__(message)
+        self.error_type = error_type
+
+
+class _AcpiShutdownTracker:
+    """Tracks initial ACPI SIGUSR2 delivery and bounded periodic retries."""
+
+    def __init__(
+        self,
+        *,
+        interval: float = ACPI_RETRY_INTERVAL_SECONDS,
+        max_retries: int = ACPI_MAX_RETRIES,
+    ) -> None:
+        self.interval = float(interval)
+        self.max_retries = int(max_retries)
+        self.sent_initial = False
+        self.retry_count = 0
+        self.last_sent = 0.0
+
+    def step(self, *, graceful_requested: bool, vm_ready: bool, child_alive: bool, now: float) -> bool:
+        """Return True if SIGUSR2 should be sent right now."""
+        if not graceful_requested or not vm_ready or not child_alive:
+            return False
+        if not self.sent_initial:
+            self.sent_initial = True
+            self.last_sent = now
+            return True
+        if self.retry_count < self.max_retries and (now - self.last_sent) >= self.interval:
+            self.retry_count += 1
+            self.last_sent = now
+            return True
+        return False
+
+
+def _acquire_run_lock(
+    lock_path: Path,
+    *,
+    max_attempts: int = RUN_LOCK_MAX_ATTEMPTS,
+    retry_delay: float = RUN_LOCK_RETRY_DELAY,
+) -> int | None:
+    """Acquire exclusive run.lock with bounded short backoff to avoid status-poll races."""
+    if lock_path.is_symlink():
+        raise RuntimeError('Refusing symlinked run.lock')
+    lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    for attempt in range(max(1, int(max_attempts))):
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock_fd
+        except BlockingIOError:
+            if attempt + 1 < max_attempts:
+                time.sleep(retry_delay)
+    os.close(lock_fd)
+    return None
+
+
+def _secure_unlink(path: Path | None) -> bool:
+    """Best-effort overwrite + unlink of a staged secret file."""
+    if path is None:
+        return False
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    if stat.S_ISREG(info.st_mode) and not path.is_symlink():
+        try:
+            fd = os.open(str(path), os.O_WRONLY | os.O_NOFOLLOW)
+            try:
+                size = min(info.st_size, 1024 * 1024)
+                if size > 0:
+                    os.write(fd, b'\x00' * size)
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+    try:
+        path.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _cleanup_stage_secrets(paths: Iterable[Path | None]) -> int:
+    removed = 0
+    for p in paths:
+        if _secure_unlink(p):
+            removed += 1
+    return removed
+
+
+def _cleanup_stale_run_dirs(work_base: Path, vm_id: str, *, exclude: Path | None = None) -> int:
+    """Remove unlocked stale run-<vm_id[:8]>-* directories for the same VM."""
+    removed = 0
+    if not work_base.is_dir() or work_base.is_symlink():
+        return 0
+    uid = os.getuid()
+    prefix = f'run-{vm_id[:8]}-'
+    for entry in sorted(work_base.glob(prefix + '*')):
+        if exclude is not None and entry == exclude:
+            continue
+        try:
+            info = entry.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+            continue
+        dir_lock = entry / '.run.lock'
+        if dir_lock.exists() and not dir_lock.is_symlink():
+            try:
+                lfd = os.open(str(dir_lock), os.O_RDWR | os.O_NOFOLLOW)
+            except OSError:
+                continue
+            try:
+                try:
+                    fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            finally:
+                os.close(lfd)
+        shutil.rmtree(entry, ignore_errors=True)
+        removed += 1
+    return removed
+
+
+def _detect_host_timezone(localtime_path: Path = Path('/etc/localtime')) -> str | None:
+    """Resolve host /etc/localtime symlink to a validated IANA timezone string."""
+    try:
+        resolved = os.path.realpath(str(localtime_path))
+    except OSError:
+        return None
+    marker = 'zoneinfo/'
+    idx = resolved.rfind(marker)
+    if idx < 0:
+        return None
+    tz = resolved[idx + len(marker):].strip('/')
+    if not tz or '..' in tz.split('/') or not _TZ_RE.fullmatch(tz):
+        return None
+    return tz
+
+
+def _check_gvproxy_vnc_listener(gvproxy_pid: int, vnc_port: int) -> str:
+    """Verify 127.0.0.1:<vnc_port> LISTEN ownership via lsof.
+
+    Returns 'owned', 'in_use_by_other', 'not_listening', or 'unverified'.
+    """
+    lsof_bin = '/usr/sbin/lsof' if Path('/usr/sbin/lsof').exists() else shutil.which('lsof')
+    if not lsof_bin:
+        return 'unverified'
+    try:
+        own_res = subprocess.run(
+            [lsof_bin, '-nP', '-a', '-p', str(gvproxy_pid),
+             f'-iTCP@127.0.0.1:{vnc_port}', '-sTCP:LISTEN', '-Fn'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 'unverified'
+    if own_res.returncode == 0 and f'n127.0.0.1:{vnc_port}' in own_res.stdout.splitlines():
+        return 'owned'
+
+    try:
+        any_res = subprocess.run(
+            [lsof_bin, '-nP', f'-iTCP@127.0.0.1:{vnc_port}', '-sTCP:LISTEN', '-Fp'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 'unverified'
+    if any_res.returncode == 0:
+        for line in any_res.stdout.splitlines():
+            if line.startswith('p') and line[1:].isdigit() and int(line[1:]) != gvproxy_pid:
+                return 'in_use_by_other'
+    return 'not_listening'
+
+
+def _scan_serial_for_mihomo_failure(serial_log: Path, offset: int) -> tuple[int, str | None]:
+    """Incrementally scan serial.log for GOLD_MIHOMO_FAILED lines."""
+    try:
+        fd = os.open(str(serial_log), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return offset, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= offset:
+            return offset, None
+        os.lseek(fd, offset, os.SEEK_SET)
+        chunk = os.read(fd, 65536)
+        new_offset = offset + len(chunk)
+    finally:
+        os.close(fd)
+    text = chunk.decode('utf-8', errors='replace')
+    for line in text.splitlines():
+        if 'GOLD_MIHOMO_FAILED:' in line:
+            detail = line.split('GOLD_MIHOMO_FAILED:', 1)[1].strip()
+            return new_offset, (detail[:200] or 'mihomo failed to start')
+    return new_offset, None
 
 
 def _probe_rfb(port: int, timeout: float = 0.8) -> str | None:
@@ -55,6 +270,8 @@ def _build_guest_boot_script(
     *,
     network_mode: str,
     share_mounts: list[tuple[str, str, bool]],
+    host_timezone: str | None = None,
+    host_utc_epoch: int | None = None,
 ) -> str:
     """Return a secret-free bash boot script injected via cloud-init seed ISO.
 
@@ -86,7 +303,14 @@ if [ -x /run/gold-vpn/mihomo ] && [ -f /run/gold-vpn/config.yaml ]; then
   modprobe tun 2>/dev/null || true
   pkill -x mihomo 2>/dev/null || true
   nohup /usr/local/bin/mihomo -d /etc/mihomo -f /etc/mihomo/config.yaml >/var/log/mihomo-gold.log 2>&1 &
+  mihomo_pid=$!
   sleep 1
+  if ! kill -0 "$mihomo_pid" 2>/dev/null; then
+    echo "GOLD_MIHOMO_FAILED: mihomo exited immediately" > /dev/hvc0 2>/dev/null || true
+  fi
+else
+  umount /run/gold-vpn 2>/dev/null || true
+  echo "GOLD_MIHOMO_FAILED: missing mihomo binary or config.yaml" > /dev/hvc0 2>/dev/null || true
 fi
 export http_proxy="http://127.0.0.1:{GUEST_MIHOMO_PORT}"
 export https_proxy="http://127.0.0.1:{GUEST_MIHOMO_PORT}"
@@ -144,9 +368,26 @@ chmod 0755 /usr/local/bin/gold-browser
             f'  export ALL_PROXY="socks5h://127.0.0.1:{GUEST_MIHOMO_PORT}"\n'
         )
     else:
-        vpn_block = """
+        epoch = int(host_utc_epoch) if isinstance(host_utc_epoch, int) and host_utc_epoch > 0 else int(time.time())
+        offline_clock_lines = [
+            f"date -u -s '@{epoch}' >/dev/null 2>&1 || true",
+        ]
+        if (
+            isinstance(host_timezone, str)
+            and host_timezone
+            and '..' not in host_timezone.split('/')
+            and _TZ_RE.fullmatch(host_timezone)
+        ):
+            q_tz = shlex.quote(host_timezone)
+            offline_clock_lines.append(
+                f'if timedatectl list-timezones 2>/dev/null | grep -Fx -- {q_tz} >/dev/null; then '
+                f'timedatectl set-timezone {q_tz} 2>/dev/null || true; fi'
+            )
+        offline_clock_block = '\n'.join(offline_clock_lines)
+        vpn_block = f"""
 # Offline sandbox mode: no external egress and no host proxy forwarding.
 pkill -x mihomo 2>/dev/null || true
+{offline_clock_block}
 cat <<'WRAP' > /usr/local/bin/gold-browser
 #!/usr/bin/env bash
 exec /usr/bin/chromium --no-sandbox --disable-gpu --password-store=basic --no-first-run --no-default-browser-check "$@"
@@ -228,7 +469,7 @@ ActiveByDefault=True
 CONFIG
   fi
 {proxy_exports}  export BROWSER=/usr/local/bin/gold-browser
-  Xtigervnc :1 -SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd" -localhost no -geometry 1440x900 -dpi 96 >/tmp/vnc.log 2>&1 &
+  Xtigervnc :1 -SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd" -BlacklistThreshold=0 -localhost no -geometry 1440x900 -dpi 96 >/tmp/vnc.log 2>&1 &
   sleep 1.2
   eval "$(dbus-launch --sh-syntax)"
   xdg-mime default gold-browser.desktop x-scheme-handler/http x-scheme-handler/https 2>/dev/null || true
@@ -236,7 +477,14 @@ CONFIG
   openbox >/tmp/openbox.log 2>&1 &
   sleep 0.8
   tint2 >/tmp/tint2.log 2>&1 &
-  while [ -e /run/gold-ime-preparing ]; do sleep 1; done
+  ime_wait=0
+  while [ -e /run/gold-ime-preparing ] && [ "$ime_wait" -lt {IME_WAIT_MAX_SECONDS} ]; do
+    sleep 1
+    ime_wait=$((ime_wait + 1))
+  done
+  if [ -e /run/gold-ime-preparing ]; then
+    echo "gold-ime: timed out waiting for IME install after {IME_WAIT_MAX_SECONDS}s" > /dev/hvc0 2>/dev/null || true
+  fi
   if command -v fcitx5 >/dev/null; then
     fcitx5 -d >/tmp/gold-ime-session.log 2>&1
   fi
@@ -252,6 +500,7 @@ def build_seed_iso(
     instance_id: str,
     hostname: str,
     boot_script: str,
+    timezone: str | None = None,
 ) -> None:
     tmp = Path(tempfile.mkdtemp(prefix='seed-', dir=str(work_root)))
     os.chmod(tmp, 0o700)
@@ -261,8 +510,17 @@ def build_seed_iso(
             encoding='utf-8',
         )
         b64 = base64.b64encode(boot_script.encode('utf-8')).decode('ascii')
+        tz_line = ''
+        if (
+            isinstance(timezone, str)
+            and timezone
+            and '..' not in timezone.split('/')
+            and _TZ_RE.fullmatch(timezone)
+        ):
+            tz_line = f'timezone: {timezone}\n'
         user_data = (
             '#cloud-config\n'
+            f'{tz_line}'
             'write_files:\n'
             '  - path: /usr/local/bin/gold-start-gui.sh\n'
             "    permissions: '0755'\n"
@@ -327,17 +585,36 @@ def run_vm(
     vdir = dreg.vm_dir(state_dir, vm_id)
     registry.safe_path(vdir, must_exist=True)
 
-    # Acquire exclusive run lock IMMEDIATELY before any compile/validation work.
-    lock_path = vdir / 'run.lock'
-    if lock_path.is_symlink():
-        raise RuntimeError('Refusing symlinked run.lock')
-    lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(lock_fd)
+    # NEW-L-1: Acquire exclusive run.lock with short backoff retry (up to 2s) to avoid status-poll races.
+    lock_fd = _acquire_run_lock(vdir / 'run.lock')
+    if lock_fd is None:
         print('Debian VM is already running', file=sys.stderr, flush=True)
         return 3
+
+    force_stop = False
+    graceful_requested = False
+    user_requested_stop = False
+    prev_sigterm = prev_sigint = prev_sigusr2 = None
+    installed_signals = False
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        nonlocal force_stop, graceful_requested, user_requested_stop
+        if signum == signal.SIGUSR2:
+            graceful_requested = True
+            user_requested_stop = True
+        else:
+            force_stop = True
+            user_requested_stop = True
+
+    # NEW-L-3: Register signal handlers IMMEDIATELY after acquiring run.lock (before ensure_helper_binary).
+    if threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigusr2 = signal.getsignal(signal.SIGUSR2)
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+        signal.signal(signal.SIGUSR2, _on_signal)
+        installed_signals = True
 
     status: dict = {
         'version': 1,
@@ -348,6 +625,7 @@ def run_vm(
         'launcher_pid': os.getpid(),
         'vm_pid': None,
         'gvproxy_pid': None,
+        'gvproxy_config': None,
         'vnc_port': None,
         'vnc_ready': False,
         'started_unix': time.time(),
@@ -363,13 +641,23 @@ def run_vm(
     host_sock = vm_sock = backend_sock = None
     backend_log = None
     run_dir: Path | None = None
+    run_dir_lock_fd: int | None = None
     sock_dir: Path | None = None
     sel = selectors.DefaultSelector()
     probe_stop = threading.Event()
-    force_stop = False
-    graceful_requested = False
+    vnc_verified = threading.Event()
+    vnc_pass_file: Path | None = None
+    vpn_config_file: Path | None = None
 
     try:
+        # M-3: Sweep unlocked stale run-<vm_id[:8]>-* directories for this VM after holding run.lock.
+        work_base = artifacts.tmp_root(state_dir)
+        _cleanup_stale_run_dirs(work_base, vm_id)
+
+        if force_stop or graceful_requested:
+            status['state'] = 'stopped'
+            return 0
+
         config = registry.read_private(vdir / 'config.json')
         if not isinstance(config, dict) or config.get('vm_id') != vm_id:
             raise RuntimeError('Invalid Debian VM config.json')
@@ -382,7 +670,14 @@ def run_vm(
         vnc_password = dreg.read_vnc_password(state_dir, vm_id)
 
         helper_bin = artifacts.ensure_helper_binary(source_dir, artifacts.debian_root(state_dir) / 'bin')
+        if force_stop or graceful_requested:
+            status['state'] = 'stopped'
+            return 0
+
         gvproxy_bin = artifacts.ensure_debian_gvproxy(state_dir, allow_download=False)
+        if force_stop or graceful_requested:
+            status['state'] = 'stopped'
+            return 0
 
         if network_mode == 'protected':
             bundle = dreg.read_vpn_bundle(state_dir, vm_id)
@@ -407,27 +702,21 @@ def run_vm(
         else:
             raise RuntimeError('Unsupported network mode: ' + network_mode)
 
+        if force_stop or graceful_requested:
+            status['state'] = 'stopped'
+            return 0
+
         configured_shares = dreg.read_debian_shares(state_dir, vm_id)
         enabled_shares = [s for s in configured_shares if s.get('enabled', True)]
 
-        work_base = artifacts.tmp_root(state_dir)
         run_dir = Path(tempfile.mkdtemp(prefix=f'run-{vm_id[:8]}-', dir=str(work_base))).resolve(strict=True)
         os.chmod(run_dir, 0o700)
+        run_dir_lock_fd = os.open(str(run_dir / '.run.lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(run_dir_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         status['active_shares'] = enabled_shares
         status['packet_stats'] = policy.snapshot()
         _write_status(vdir, status)
-
-        def _on_signal(signum: int, _frame: object) -> None:
-            nonlocal force_stop, graceful_requested
-            if signum == signal.SIGUSR2:
-                graceful_requested = True
-            else:
-                force_stop = True
-
-        signal.signal(signal.SIGTERM, _on_signal)
-        signal.signal(signal.SIGINT, _on_signal)
-        signal.signal(signal.SIGUSR2, _on_signal)
 
         share_args: list[str] = []
         guest_mounts: list[tuple[str, str, bool]] = []
@@ -446,11 +735,12 @@ def run_vm(
             vpn_stage.mkdir(mode=0o700)
             shutil.copyfile(mihomo_bin, vpn_stage / 'mihomo')
             os.chmod(vpn_stage / 'mihomo', 0o755)
-            (vpn_stage / 'config.yaml').write_text(
+            vpn_config_file = vpn_stage / 'config.yaml'
+            vpn_config_file.write_text(
                 json.dumps(mihomo_cfg, sort_keys=True, separators=(',', ':'), ensure_ascii=True) + '\n',
                 encoding='utf-8',
             )
-            os.chmod(vpn_stage / 'config.yaml', 0o600)
+            os.chmod(vpn_config_file, 0o600)
             share_args.extend(['--share', f'gvm-vpn:{vpn_stage}:ro'])
 
         for idx, sh in enumerate(enabled_shares):
@@ -460,9 +750,13 @@ def run_vm(
             guest_mounts.append((tag, sh['name'], bool(sh['read_only'])))
 
         seed_iso = run_dir / 'seed.iso'
+        host_tz = _detect_host_timezone() if network_mode == 'offline' else None
+        host_epoch = int(time.time()) if network_mode == 'offline' else None
         boot_script = _build_guest_boot_script(
             network_mode=network_mode,
             share_mounts=guest_mounts,
+            host_timezone=host_tz,
+            host_utc_epoch=host_epoch,
         )
         build_seed_iso(
             seed_iso,
@@ -470,12 +764,15 @@ def run_vm(
             instance_id=f'gold-deb-{vm_id[:8]}-{int(time.time())}',
             hostname=f'gold-{vm_id[:8]}',
             boot_script=boot_script,
+            timezone=host_tz,
         )
+        if force_stop or graceful_requested:
+            status['state'] = 'stopped'
+            return 0
 
         # Use short /private/tmp dir for AF_UNIX sockets so sun_path stays << 104 bytes on Darwin!
         sock_dir = artifacts.short_socket_dir('gl-')
         gv_sock = sock_dir / 'gv.sock'
-        api_sock = sock_dir / 'api.sock'
         client_sock = sock_dir / 'f.sock'
         gv_cfg = run_dir / 'gv.yaml'
         gv_cfg.write_text(
@@ -491,16 +788,20 @@ def run_vm(
             f'    "127.0.0.1:{vnc_port}": "{GUEST_IP}:{GUEST_VNC_PORT}"\n',
             encoding='utf-8',
         )
+        status['gvproxy_config'] = str(gv_cfg)
 
         backend_log = (run_dir / 'gvproxy.log').open('wb')
         backend = subprocess.Popen(
             [str(gvproxy_bin), '--config', str(gv_cfg), '--listen-vfkit', f'unixgram://{gv_sock}',
-             '--services', f'unix://{api_sock}', '--mtu', '1500'],
+             '--mtu', '1500'],
             stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT, close_fds=True,
         )
 
         deadline = time.monotonic() + 15.0
         while not gv_sock.exists():
+            if force_stop or graceful_requested:
+                status['state'] = 'stopped'
+                return 0
             if backend.poll() is not None or time.monotonic() > deadline:
                 raise RuntimeError('gvproxy backend failed to start')
             time.sleep(0.05)
@@ -552,88 +853,168 @@ def run_vm(
         vnc_banner: list[str] = []
 
         def _probe_loop() -> None:
-            while not probe_stop.is_set() and not vnc_banner:
-                banner = _probe_rfb(vnc_port, timeout=0.8)
-                if banner:
-                    vnc_banner.append(banner)
-                    return
+            while not probe_stop.is_set() and not vnc_verified.is_set():
+                if not vnc_banner:
+                    banner = _probe_rfb(vnc_port, timeout=0.8)
+                    if banner:
+                        vnc_banner.append(banner)
                 probe_stop.wait(0.8)
 
         threading.Thread(target=_probe_loop, daemon=True).start()
 
         last_status_flush = time.monotonic()
         t_start = last_status_flush
+        last_port_check = t_start
+        last_serial_check = t_start
+        serial_offset = 0
         vm_ready = False
-        sent_acpi = False
+        backend_dead = False
+        backend_error: str | None = None
+        acpi = _AcpiShutdownTracker()
+
+        def _handle_backend_failure(reason: str) -> None:
+            nonlocal backend_dead, backend_error, graceful_requested
+            if backend_dead:
+                return
+            backend_dead = True
+            try:
+                sel.unregister(backend_sock)
+            except (KeyError, ValueError):
+                pass
+            if not user_requested_stop and backend_error is None:
+                backend_error = reason
+            graceful_requested = True
+            print(f'[debian_launcher] gvproxy failure ({reason}); requesting graceful ACPI shutdown', file=sys.stderr, flush=True)
 
         while child.poll() is None and not force_stop:
             now = time.monotonic()
 
+            # Monitor gvproxy backend health every iteration.
+            if not backend_dead and backend.poll() is not None:
+                _handle_backend_failure(f'gvproxy_exit_{backend.returncode}')
+
+            # M-3: NEVER delete staged secrets at vm.ready (guest may not have mounted/read them yet).
             if not vm_ready and ready_file.is_file():
                 vm_ready = True
                 if status['state'] == 'starting':
                     status['state'] = 'running'
+                    status['packet_stats'] = policy.snapshot()
                     _write_status(vdir, status)
                     last_status_flush = now
 
-            # On graceful SIGUSR2: wait until vm_ready (SIGUSR2 handler armed), then send ACPI request once!
-            if graceful_requested and vm_ready and not sent_acpi:
-                sent_acpi = True
+            # NEW-M-2: Send ACPI SIGUSR2 once vm_ready, then resend every 20s up to 5 times while stopping.
+            if acpi.step(
+                graceful_requested=graceful_requested,
+                vm_ready=vm_ready,
+                child_alive=(child.poll() is None),
+                now=now,
+            ):
                 try:
                     child.send_signal(signal.SIGUSR2)
                 except ProcessLookupError:
                     pass
-                status['state'] = 'stopping'
-                status['packet_stats'] = policy.snapshot()
-                _write_status(vdir, status)
-                last_status_flush = now
+                if status['state'] != 'stopping':
+                    status['state'] = 'stopping'
+                    status['packet_stats'] = policy.snapshot()
+                    _write_status(vdir, status)
+                    last_status_flush = now
 
+            # M-13 + NEW-L-4 + M-3: Verify VNC listener belongs to our gvproxy before setting vnc_ready=True,
+            # and immediately scrub staged secret files once vnc_ready first becomes True.
             if not status['vnc_ready'] and vnc_banner:
-                status['vnc_ready'] = True
-                status['packet_stats'] = policy.snapshot()
-                _write_status(vdir, status)
-                last_status_flush = now
-                if self_test and not sent_acpi:
-                    graceful_requested = True
+                owner = _check_gvproxy_vnc_listener(backend.pid, vnc_port)
+                if owner == 'owned':
+                    status['vnc_ready'] = True
+                    vnc_verified.set()
+                    _cleanup_stage_secrets((vnc_pass_file, vpn_config_file))
+                    status['packet_stats'] = policy.snapshot()
+                    _write_status(vdir, status)
+                    last_status_flush = now
+                    if self_test and not acpi.sent_initial:
+                        graceful_requested = True
+                        user_requested_stop = True
+                elif owner == 'in_use_by_other':
+                    raise LauncherError(
+                        'vnc_port_in_use',
+                        f'本地 VNC 端口 127.0.0.1:{vnc_port} 已被其他进程占用',
+                    )
+                else:
+                    vnc_banner.clear()
+            elif not status['vnc_ready'] and not backend_dead and (now - last_port_check >= 2.0):
+                last_port_check = now
+                if _check_gvproxy_vnc_listener(backend.pid, vnc_port) == 'in_use_by_other':
+                    raise LauncherError(
+                        'vnc_port_in_use',
+                        f'本地 VNC 端口 127.0.0.1:{vnc_port} 已被其他进程占用',
+                    )
+
+            # L-11: Detect Mihomo startup failure emitted to /dev/hvc0 -> serial.log.
+            if (
+                network_mode == 'protected'
+                and not status.get('mihomo_failed')
+                and (now - last_serial_check >= 2.0)
+            ):
+                last_serial_check = now
+                serial_offset, mihomo_err = _scan_serial_for_mihomo_failure(serial_log, serial_offset)
+                if mihomo_err is not None:
+                    status['mihomo_failed'] = True
+                    status['mihomo_error'] = mihomo_err
+                    status['packet_stats'] = policy.snapshot()
+                    _write_status(vdir, status)
+                    last_status_flush = now
 
             if self_test and not status['vnc_ready'] and now - t_start > 45.0:
                 raise RuntimeError('Self-test timeout waiting for VNC RFB banner')
-            if self_test and sent_acpi and now - t_start > 75.0:
+            if self_test and acpi.sent_initial and now - t_start > 75.0:
                 raise RuntimeError('Self-test timeout waiting for graceful ACPI poweroff')
 
-            if now - last_status_flush >= 3.0:
-                status['packet_stats'] = policy.snapshot()
-                _write_status(vdir, status)
+            # Opt 2: Throttle packet_stats persistence (every 10s, only when changed).
+            if now - last_status_flush >= STATUS_FLUSH_INTERVAL_SECONDS:
+                snap = policy.snapshot()
+                if snap != status.get('packet_stats'):
+                    status['packet_stats'] = snap
+                    _write_status(vdir, status)
                 last_status_flush = now
 
+            # Opt 1: Batch-drain ready frames with per-turn cap to prevent starvation.
             for key, _ in sel.select(timeout=0.05):
                 sock = key.fileobj
-                try:
-                    data, _, flags, _ = sock.recvmsg(4096)
-                except BlockingIOError:
-                    continue
-                if not data or (flags & socket.MSG_TRUNC):
-                    continue
-                if key.data == 'from_vm':
-                    if policy.allow_outbound(data):
-                        try:
-                            backend_sock.send(data)
-                        except OSError as exc:
-                            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
-                                raise
-                else:
-                    if policy.allow_inbound(data):
-                        try:
-                            host_sock.send(data)
-                        except OSError as exc:
-                            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
-                                raise
+                for _ in range(MAX_FRAMES_PER_POLL):
+                    try:
+                        data, _, flags, _ = sock.recvmsg(4096)
+                    except BlockingIOError:
+                        break
+                    if not data or (flags & socket.MSG_TRUNC):
+                        continue
+                    if key.data == 'from_vm':
+                        if backend_dead:
+                            continue
+                        if policy.allow_outbound(data):
+                            try:
+                                backend_sock.send(data)
+                            except OSError as exc:
+                                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+                                    # L-8: Trigger graceful ACPI shutdown instead of hard-killing guest.
+                                    _handle_backend_failure(f'gvproxy_send_{exc.errno}')
+                                    break
+                    else:
+                        if policy.allow_inbound(data):
+                            try:
+                                host_sock.send(data)
+                            except OSError as exc:
+                                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+                                    graceful_requested = True
+                                    break
 
         if force_stop and child.poll() is None:
             _stop_proc(child, signum=signal.SIGTERM, timeout=10.0)
 
         rc = child.poll()
         status['exit_code'] = rc
+        if backend_error and not force_stop:
+            status['state'] = 'failed-closed'
+            status['error_type'] = backend_error
+            return 1
         if not force_stop and rc not in (0, None):
             status['state'] = 'failed'
             status['error_type'] = f'vm_exit_{rc}'
@@ -642,8 +1023,8 @@ def run_vm(
         return 0
     except Exception as exc:
         status['state'] = 'failed-closed'
-        status['error_type'] = type(exc).__name__
-        print(f'[debian_launcher] Failed closed ({type(exc).__name__}): {exc}', file=sys.stderr, flush=True)
+        status['error_type'] = getattr(exc, 'error_type', type(exc).__name__)
+        print(f'[debian_launcher] Failed closed ({status["error_type"]}): {exc}', file=sys.stderr, flush=True)
         return 1
     finally:
         probe_stop.set()
@@ -659,6 +1040,12 @@ def run_vm(
         _stop_proc(backend, signum=signal.SIGTERM, timeout=5.0)
         if backend_log is not None:
             backend_log.close()
+        _cleanup_stage_secrets((vnc_pass_file, vpn_config_file))
+        if run_dir_lock_fd is not None:
+            try:
+                os.close(run_dir_lock_fd)
+            except OSError:
+                pass
         if run_dir is not None:
             shutil.rmtree(run_dir, ignore_errors=True)
         if sock_dir is not None:
@@ -670,6 +1057,10 @@ def run_vm(
             _write_status(vdir, status)
         finally:
             os.close(lock_fd)
+            if installed_signals:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+                signal.signal(signal.SIGINT, prev_sigint)
+                signal.signal(signal.SIGUSR2, prev_sigusr2)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -246,27 +246,42 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _validate_loopback_proxy(loopback_proxy):
+    _need(_text(loopback_proxy, 100) and '\\' not in loopback_proxy
+          and not any(c.isspace() for c in loopback_proxy), 'unsafe-loopback-proxy')
+    try:
+        parsed = urllib.parse.urlsplit(loopback_proxy)
+        _need(parsed.scheme == 'http' and parsed.hostname in ('127.0.0.1', '::1')
+              and parsed.username is None and parsed.password is None
+              and parsed.path == '' and not parsed.query and not parsed.fragment
+              and parsed.port is not None and 0 < parsed.port < 65536,
+              'unsafe-loopback-proxy')
+        expected_host = '[::1]' if parsed.hostname == '::1' else '127.0.0.1'
+        _need(parsed.netloc == '%s:%s' % (expected_host, parsed.port), 'unsafe-loopback-proxy')
+    except ValueError:
+        raise ArtifactError('unsafe-loopback-proxy') from None
+    return parsed
+
+
+class _ExplicitProxyHandler(urllib.request.ProxyHandler):
+    def proxy_open(self, req, proxy, protocol):
+        # ProxyHandler otherwise consults ambient NO_PROXY/system bypass rules.
+        # Only our already validated literal loopback endpoint reaches here.
+        parsed = _validate_loopback_proxy(proxy)
+        _need(req.type == 'https' and protocol == 'https', 'untrusted-proxy-request')
+        req.set_proxy(parsed.netloc, 'http')
+        return None
+
+
 def _build_opener(loopback_proxy=None):
     # Never inspect ambient proxies, cookies, profiles or credentials. A caller
     # may explicitly use an existing credential-free local HTTP CONNECT proxy;
     # HTTPS certificate verification remains the urllib default.
     proxies = {}
     if loopback_proxy is not None:
-        _need(_text(loopback_proxy, 100) and '\\' not in loopback_proxy
-              and not any(c.isspace() for c in loopback_proxy), 'unsafe-loopback-proxy')
-        try:
-            parsed = urllib.parse.urlsplit(loopback_proxy)
-            _need(parsed.scheme == 'http' and parsed.hostname in ('127.0.0.1', '::1')
-                  and parsed.username is None and parsed.password is None
-                  and parsed.path == '' and not parsed.query and not parsed.fragment
-                  and parsed.port is not None and 0 < parsed.port < 65536,
-                  'unsafe-loopback-proxy')
-            expected_host = '[::1]' if parsed.hostname == '::1' else '127.0.0.1'
-            _need(parsed.netloc == '%s:%s' % (expected_host, parsed.port), 'unsafe-loopback-proxy')
-        except ValueError:
-            raise ArtifactError('unsafe-loopback-proxy') from None
+        _validate_loopback_proxy(loopback_proxy)
         proxies = {'https': loopback_proxy}
-    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect())
+    return urllib.request.build_opener(_ExplicitProxyHandler(proxies), _NoRedirect())
 
 
 def _checked_directory(path, private=False, create=False):

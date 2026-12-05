@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import gzip
 import hashlib
 import os
@@ -15,7 +16,9 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
+import threading
 import urllib.parse
 import urllib.request
 import uuid
@@ -198,13 +201,13 @@ def tmp_root(state_dir: Path) -> Path:
 
 
 def short_socket_dir(prefix: str = 'g-') -> Path:
-    """Create a short private 0700 directory under /private/tmp for AF_UNIX sockets.
+    """Create a short private 0700 directory for AF_UNIX sockets.
 
     macOS Darwin sun_path is capped at 104 bytes; ~/Library/Application Support/...
     paths easily exceed 104 bytes and fail AF_UNIX bind() with 'path too long'.
     Only ephemeral Unix domain sockets live here; disks/seeds stay under STATE_DIR.
     """
-    base = Path('/private/tmp')
+    base = Path('/private/tmp') if sys.platform == 'darwin' else Path(tempfile.gettempdir()).resolve(strict=True)
     path = Path(tempfile.mkdtemp(prefix=prefix, dir=str(base))).resolve(strict=True)
     os.chmod(path, 0o700)
     return path
@@ -277,6 +280,11 @@ def ensure_helper_binary(source_dir: Path, build_dir: Path) -> Path:
                 pass
 
 
+_GVPROXY_VERIFY_CACHE_LOCK = threading.Lock()
+_GVPROXY_VERIFY_CACHE: dict[tuple[str, int, int, int, int, int], bool] = {}
+_GVPROXY_CACHE_MAX = 64
+
+
 def _gvproxy_matches_pin(path: Path, *, full_verify: bool = False) -> bool:
     """Verify candidate matches pinned host_tools.GVPROXY_SHA256 & Red Hat notarization."""
     try:
@@ -286,7 +294,24 @@ def _gvproxy_matches_pin(path: Path, *, full_verify: bool = False) -> bool:
         if full_verify:
             host_tools.verify_gvproxy(path)
             return True
-        return sha256_file(path) == host_tools.GVPROXY_SHA256
+        cache_key = (
+            str(path),
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+        with _GVPROXY_VERIFY_CACHE_LOCK:
+            cached = _GVPROXY_VERIFY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        matched = sha256_file(path) == host_tools.GVPROXY_SHA256
+        with _GVPROXY_VERIFY_CACHE_LOCK:
+            if len(_GVPROXY_VERIFY_CACHE) >= _GVPROXY_CACHE_MAX:
+                _GVPROXY_VERIFY_CACHE.clear()
+            _GVPROXY_VERIFY_CACHE[cache_key] = matched
+        return matched
     except (ValueError, OSError, DebianArtifactError, host_tools.HostToolError):
         return False
 
@@ -320,8 +345,12 @@ def locate_gvproxy(state_dir: Path, *, full_verify: bool = False, require_execut
             candidates.append(entry)
 
     for candidate in candidates:
-        if require_executable and not (candidate.lstat().st_mode & stat.S_IXUSR):
-            continue
+        if require_executable:
+            try:
+                if not (candidate.lstat().st_mode & stat.S_IXUSR):
+                    continue
+            except OSError:
+                continue
         if _gvproxy_matches_pin(candidate, full_verify=full_verify):
             return candidate
     return None
@@ -357,10 +386,18 @@ def ensure_debian_gvproxy(state_dir: Path, *, allow_download: bool = False) -> P
     tmp = Path(tmp_name)
     try:
         shutil.copyfile(source, tmp)
-        try:
-            quarantine_policy.propagate(source, tmp)
-        except Exception:
-            pass
+        if sys.platform == 'darwin':
+            has_quarantine = False
+            try:
+                quarantine_policy.read(source)
+                has_quarantine = True
+            except quarantine_policy.QuarantineError:
+                has_quarantine = False
+            if has_quarantine:
+                try:
+                    quarantine_policy.propagate(source, tmp)
+                except (quarantine_policy.QuarantineError, OSError, ValueError):
+                    raise DebianArtifactError('gvproxy_quarantine_failed', '无法保留官方 gvproxy 的隔离属性') from None
         os.chmod(tmp, 0o700)
         host_tools.verify_gvproxy(tmp)
         os.replace(str(tmp), str(target))
@@ -474,16 +511,101 @@ def ensure_mihomo_linux(
                 pass
 
 
+def _sparse_copy_file(src: Path, dst: Path, chunk_size: int = 1024 * 1024) -> None:
+    """Pure-Python sparse-aware file copy preserving holes without allocating zero blocks."""
+    total_size = src.stat().st_size
+    with src.open('rb') as fin, dst.open('wb') as fout:
+        if hasattr(os, 'SEEK_DATA') and hasattr(os, 'SEEK_HOLE'):
+            src_fd = fin.fileno()
+            pos = 0
+            while pos < total_size:
+                try:
+                    data_start = os.lseek(src_fd, pos, os.SEEK_DATA)
+                except OSError as exc:
+                    if exc.errno == errno.ENXIO:
+                        break
+                    data_start = pos
+                try:
+                    hole_start = os.lseek(src_fd, data_start, os.SEEK_HOLE)
+                except OSError:
+                    hole_start = total_size
+                os.lseek(src_fd, data_start, os.SEEK_SET)
+                fout.seek(data_start)
+                remaining = hole_start - data_start
+                while remaining > 0:
+                    buf = os.read(src_fd, min(chunk_size, remaining))
+                    if not buf:
+                        break
+                    fout.write(buf)
+                    remaining -= len(buf)
+                pos = hole_start
+            fout.truncate(total_size)
+            return
+
+        zero_chunk = b'\x00' * chunk_size
+        offset = 0
+        while True:
+            chunk = fin.read(chunk_size)
+            if not chunk:
+                break
+            if (len(chunk) == chunk_size and chunk == zero_chunk) or not any(chunk):
+                offset += len(chunk)
+                continue
+            fout.seek(offset)
+            fout.write(chunk)
+            offset += len(chunk)
+        fout.truncate(total_size)
+
+
 def apfs_clone_file(src: Path, dst: Path) -> None:
-    """Copy a disk image using APFS copy-on-write (cp -c) with safe fallback."""
+    """Copy a disk image using APFS copy-on-write (cp -c) on macOS, or sparse/reflink copy elsewhere."""
     src = registry.safe_path(src, must_exist=True)
     registry.safe_path(dst, must_exist=False)
-    res = subprocess.run(
-        ['/bin/cp', '-c', str(src), str(dst)],
-        stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False,
-    )
-    if res.returncode != 0:
-        shutil.copyfile(src, dst)
+    if sys.platform == 'darwin':
+        try:
+            res = subprocess.run(
+                ['/bin/cp', '-c', str(src), str(dst)],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            try:
+                dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise DebianArtifactError('clone_timeout', 'APFS 写时复制磁盘克隆超时') from None
+        except OSError:
+            raise DebianArtifactError('clone_failed', '无法执行 APFS 写时复制磁盘克隆') from None
+        if res.returncode != 0:
+            try:
+                dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise DebianArtifactError('clone_failed', 'APFS 写时复制磁盘克隆失败（请确认状态目录位于 APFS 卷且磁盘空间充足）')
+        os.chmod(dst, 0o600)
+        return
+
+    cp_bin = shutil.which('cp')
+    copied = False
+    if cp_bin:
+        try:
+            res = subprocess.run(
+                [cp_bin, '--reflink=auto', '--sparse=always', str(src), str(dst)],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False,
+            )
+            if res.returncode == 0:
+                copied = True
+            else:
+                try:
+                    dst.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+    if not copied:
+        _sparse_copy_file(src, dst)
     os.chmod(dst, 0o600)
 
 

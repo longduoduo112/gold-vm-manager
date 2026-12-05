@@ -42,7 +42,7 @@ def request_github(method, url, fields=None, access_token=None):
             raise StarError('invalid_endpoint')
         headers.update({'Authorization': 'Bearer ' + access_token,
                         'Accept': 'application/vnd.github+json',
-                        'X-GitHub-Api-Version': '2026-03-10', 'Content-Length': '0'})
+                        'X-GitHub-Api-Version': '2022-11-28', 'Content-Length': '0'})
     else:
         headers['Content-Type'] = 'application/x-www-form-urlencoded'
     try:
@@ -143,56 +143,104 @@ class StarService:
             return self._public()
 
     def poll(self, flow_id):
-        # Serialize exchange and completion: duplicate requests cannot double-
-        # submit, and a cancellation received before a poll prevents its PUT.
+        # Perform network calls outside the lock so concurrent status/cancel
+        # calls never stall on I/O, while serializing polls per flow_id and
+        # rechecking flow state before mutating or issuing the star PUT.
         with self.lock:
             self._check_flow(flow_id)
             current = self._public()
-            if current['status'] != 'pending' or self.clock() < self.flow['next_poll']:
+            if current['status'] != 'pending' or self.clock() < self.flow['next_poll'] or self.flow.get('polling'):
                 return current
+            client_id = self.client_id
+            device_code = self.flow['device_code']
+            self.flow['polling'] = True
+
+        data = None
+        token = None
+        try:
             try:
                 status, data = self.request('POST', TOKEN_URL, {
-                    'client_id': self.client_id, 'device_code': self.flow['device_code'],
+                    'client_id': client_id, 'device_code': device_code,
                     'grant_type': 'urn:ietf:params:oauth:grant-type:device_code',
                     'repository_id': REPOSITORY_ID})
+            except StarError:
+                with self.lock:
+                    if self.flow and secrets.compare_digest(flow_id, self.flow['flow_id']):
+                        self.flow.pop('polling', None)
+                        if self.flow['status'] == 'pending':
+                            self._finish('error')
+                    return self._public()
+
+            with self.lock:
+                self._check_flow(flow_id)
+                if self.flow['status'] != 'pending':
+                    self.flow.pop('polling', None)
+                    return self._public()
                 self.flow['next_poll'] = self.clock() + self.flow['interval']
                 if status != 200:
                     self._finish('error')
-                elif data.get('error') == 'authorization_pending':
-                    pass
-                elif data.get('error') == 'slow_down':
+                    return self._public()
+                err = data.get('error')
+                if err == 'authorization_pending':
+                    self.flow.pop('polling', None)
+                    return self._public()
+                if err == 'slow_down':
                     reported = data.get('interval')
                     self.flow['interval'] = max(self.flow['interval'] + 5,
                                                 reported if type(reported) is int else 0)
                     self.flow['next_poll'] = self.clock() + self.flow['interval']
-                elif data.get('error') in ('expired_token', 'token_expired'):
+                    self.flow.pop('polling', None)
+                    return self._public()
+                if err in ('expired_token', 'token_expired'):
                     self._finish('expired')
-                elif data.get('error') == 'access_denied':
+                    return self._public()
+                if err == 'access_denied':
                     self._finish('denied')
-                elif data.get('error'):
+                    return self._public()
+                if err:
                     self._finish('error')
-                else:
-                    token = data.get('access_token')
-                    # A desktop GitHub App user token; reject malformed values.
-                    if not isinstance(token, str) or not re.fullmatch(r'ghu_[A-Za-z0-9_]{16,512}', token):
-                        self._finish('error')
-                    elif self.clock() >= self.flow['expires_at']:
-                        self._finish('expired')
-                    else:
-                        status, _ = self.request('PUT', STAR_URL, access_token=token)
-                        if status == 204:
-                            self.completed = True
-                            self._finish('starred')
-                            try:
-                                self.save_receipt({'version': 1, 'repository': REPOSITORY, 'starred': True})
-                                self.persisted = True
-                            except Exception:
-                                self.persisted = False
-                        else:
-                            self._finish('error')
-                    # Discard access/refresh tokens without writing any logs.
-                    data.clear()
+                    return self._public()
+                token = data.get('access_token')
+                data.clear()
+                # A desktop GitHub App user token; reject malformed values.
+                if not isinstance(token, str) or not re.fullmatch(r'ghu_[A-Za-z0-9_]{16,512}', token):
                     token = None
+                    self._finish('error')
+                    return self._public()
+                if self.clock() >= self.flow['expires_at']:
+                    token = None
+                    self._finish('expired')
+                    return self._public()
+
+            try:
+                star_status, _ = self.request('PUT', STAR_URL, access_token=token)
+                star_failed = False
             except StarError:
-                self._finish('error')
-            return self._public()
+                star_status = None
+                star_failed = True
+            finally:
+                # Immediately discard the OAuth token from memory once PUT finishes.
+                token = None
+
+            with self.lock:
+                self._check_flow(flow_id)
+                self.flow.pop('polling', None)
+                if self.flow['status'] == 'pending':
+                    if not star_failed and star_status == 204:
+                        self.completed = True
+                        self._finish('starred')
+                        try:
+                            self.save_receipt({'version': 1, 'repository': REPOSITORY, 'starred': True})
+                            self.persisted = True
+                        except Exception:
+                            self.persisted = False
+                    else:
+                        self._finish('error')
+                return self._public()
+        finally:
+            token = None
+            if isinstance(data, dict):
+                data.clear()
+            with self.lock:
+                if self.flow and secrets.compare_digest(flow_id, self.flow['flow_id']):
+                    self.flow.pop('polling', None)

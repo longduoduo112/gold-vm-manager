@@ -21,10 +21,15 @@ import json
 import math
 import os
 from pathlib import Path
+import plistlib
 import re
+import select
 import shutil
+import signal
 import stat
 import subprocess
+import threading
+import time
 import unicodedata
 import uuid
 
@@ -152,30 +157,17 @@ chmod 755 "$TMP"
 [ "$(digest "$TMP")" = "$EXPECTED_SHA256" ] || { rm -f "$TMP"; fail "复制后的文件不一致。"; }
 mv -f "$TMP" "$DEST" || fail "复制 @AGENT@ 失败。"
 
-cat > "$PLIST.tmp" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>$LABEL</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>$DEST</string>
-		<string>--run-vdagent</string>
-	</array>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<true/>
-	<key>StandardOutPath</key>
-	<string>$LOG_DIR/agent.log</string>
-	<key>StandardErrorPath</key>
-	<string>$LOG_DIR/agent.log</string>
-</dict>
-</plist>
-PLIST
-plutil -lint -s "$PLIST.tmp" >/dev/null 2>&1 || { rm -f "$PLIST.tmp"; fail "生成的登录项配置无效。"; }
+/usr/bin/plutil -create xml1 "$PLIST.tmp" \
+  && /usr/bin/plutil -insert Label -string "$LABEL" "$PLIST.tmp" \
+  && /usr/bin/plutil -insert ProgramArguments -array "$PLIST.tmp" \
+  && /usr/bin/plutil -insert ProgramArguments.0 -string "$DEST" "$PLIST.tmp" \
+  && /usr/bin/plutil -insert ProgramArguments.1 -string "--run-vdagent" "$PLIST.tmp" \
+  && /usr/bin/plutil -insert RunAtLoad -bool true "$PLIST.tmp" \
+  && /usr/bin/plutil -insert KeepAlive -bool true "$PLIST.tmp" \
+  && /usr/bin/plutil -insert StandardOutPath -string "$LOG_DIR/agent.log" "$PLIST.tmp" \
+  && /usr/bin/plutil -insert StandardErrorPath -string "$LOG_DIR/agent.log" "$PLIST.tmp" \
+  || { rm -f "$PLIST.tmp"; fail "无法生成登录项配置。"; }
+/usr/bin/plutil -lint -s "$PLIST.tmp" >/dev/null 2>&1 || { rm -f "$PLIST.tmp"; fail "生成的登录项配置无效。"; }
 mv -f "$PLIST.tmp" "$PLIST" || fail "无法写入登录项配置。"
 launchctl bootstrap "$DOMAIN" "$PLIST" >/dev/null 2>&1 || fail "macOS 没有加载剪贴板服务。请在「系统设置 → 通用 → 登录项与扩展」里确认它没有被关闭，再运行一次。"
 sleep 2
@@ -209,6 +201,29 @@ class OneClickError(ValueError):
     def __init__(self, code):
         self.code = code
         super().__init__(code)
+
+
+RESTORE_TIMEOUT_SECONDS = 3600
+RESTORE_STALL_TIMEOUT_SECONDS = 900
+_STOP_REQUESTED = False
+
+
+def _handle_stop_signal(signum, frame):
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = True
+
+
+def _reap_worker(proc):
+    """Reap detached worker subprocess in a daemon thread to avoid zombie processes."""
+    wait = getattr(proc, 'wait', None)
+    if not callable(wait):
+        return
+    def _wait():
+        try:
+            wait()
+        except Exception:
+            pass
+    threading.Thread(target=_wait, name='oneclick-worker-reaper', daemon=True).start()
 
 
 def _need(value, code):
@@ -322,12 +337,22 @@ def capabilities():
     from preinstall_materials import capability_report
     from guest_app_pins import reviewed_manifests
     platform = capability_report()
-    try:
-        prerequisites = host_tools.source_prerequisites()
-        prerequisites_ready = True
-    except Exception:
-        prerequisites = {'status': 'missing-or-unavailable', 'notarized': False}
-        prerequisites_ready = False
+    portable_receipt = HERE / host_tools.HELPERS_PORTABLE_RECEIPT
+    if os.path.lexists(str(portable_receipt)):
+        try:
+            host_tools._verify_portable_helpers(HERE, 'runtime')
+            prerequisites = {'status': 'packaged-portable-helpers', 'notarized': False}
+            prerequisites_ready = True
+        except Exception:
+            prerequisites = {'status': 'invalid-portable-helpers', 'notarized': False}
+            prerequisites_ready = False
+    else:
+        try:
+            prerequisites = host_tools.source_prerequisites()
+            prerequisites_ready = True
+        except Exception:
+            prerequisites = {'status': 'missing-or-unavailable', 'notarized': False}
+            prerequisites_ready = False
     required = ('vpn_store.py', 'preinstall_runtime.py', 'preinstall_materials.py')
     complete = all((HERE / name).is_file() for name in required)
     # Compiled app resources are checked again by resolve_helpers at use, not trusted here.
@@ -364,7 +389,8 @@ def start(payload, *, state_dir=None, tart_home=None):
     registry.private_dir(state)
     _safe_tart_root(home, create=True)
     _safe_tart_root(home / 'vms', create=True)
-    known = names_on_disk(home) | set(registry.load_registry(state / 'registry.json')['vms'])
+    known = (names_on_disk(home) | set(registry.load_registry(state / 'registry.json')['vms'])
+             | lifecycle.debian_vm_names(state))
     d = validated_request(payload, known, host_memory=_host_memory())
     _need(capabilities()['ready'], 'preinstall-capabilities-unavailable')
     defer = d.get('defer_vpn') is True
@@ -377,12 +403,13 @@ def start(payload, *, state_dir=None, tart_home=None):
     try:
         _lock(fd, state)
         lifecycle.finalize_replaced_download(state, home)
-        old = lifecycle.status(state_dir=state, tart_home=home)
+        old = lifecycle.status(state_dir=state, tart_home=home, lock_held_by_caller=True)
         _need(not old or (not old.get('recovery_required') and not lifecycle.is_active(old)
                          and not lifecycle.waiting_for_vpn(old)
                          and not (old.get('offline_preinstall') or {}).get('active')),
               'existing-job-requires-completion-or-review')
-        known = names_on_disk(home) | set(registry.load_registry(state / 'registry.json')['vms'])
+        known = (names_on_disk(home) | set(registry.load_registry(state / 'registry.json')['vms'])
+                 | lifecycle.debian_vm_names(state))
         _need(_name_key(d['name']) not in {_name_key(n) for n in known}, 'fresh-name-required')
         jid = uuid.uuid4().hex
         jobdir = state / 'build-jobs' / jid
@@ -403,15 +430,21 @@ def start(payload, *, state_dir=None, tart_home=None):
         registry.write_private(state / 'build-current.json', initial)
         try:
             with (jobdir / 'worker.log').open('x') as log:
-                subprocess.Popen(['/usr/bin/python3', '-B', str(HERE / 'oneclick.py'), '--worker', jid,
-                                  '--lock-fd', str(fd), '--state-dir', str(state), '--tart-home', str(home)],
-                                 env=_env(registry.HOME, home), stdin=subprocess.DEVNULL, stdout=log,
-                                 stderr=subprocess.STDOUT, start_new_session=True, close_fds=True, pass_fds=(fd,))
+                proc = subprocess.Popen(['/usr/bin/python3', '-B', str(HERE / 'oneclick.py'), '--worker', jid,
+                                         '--lock-fd', str(fd), '--state-dir', str(state), '--tart-home', str(home)],
+                                        env=_env(registry.HOME, home), stdin=subprocess.DEVNULL, stdout=log,
+                                        stderr=subprocess.STDOUT, start_new_session=True, close_fds=True, pass_fds=(fd,))
         except Exception:
-            initial.update(phase='failed', message='后台任务未启动；配置已绑定，不会自动重试。', updated_at=_now())
+            if not defer:
+                try:
+                    vpn_store.release_configuration(state, d['vpn_configuration_id'], jid)
+                except Exception:
+                    pass
+            initial.update(phase='failed', message='后台任务未启动；已释放本次绑定的配置，不会自动重试。', updated_at=_now())
             registry.write_private(jobdir / 'status.json', initial)
             registry.write_private(state / 'build-current.json', initial)
             raise OneClickError('worker-start-failed') from None
+        _reap_worker(proc)
         return initial
     finally:
         os.close(fd)
@@ -476,7 +509,8 @@ def _deferred_checkpoint(c, record, current):
           and not os.path.lexists(c.stage / 'suspend.bin') and not os.path.lexists(c.stage / 'control.sock'),
           'invalid-deferred-stage-checkpoint')
     name = registry.validate_name(record['name'])
-    known = names_on_disk(c.tart_home) | set(registry.load_registry(c.state / 'registry.json')['vms'])
+    known = (names_on_disk(c.tart_home) | set(registry.load_registry(c.state / 'registry.json')['vms'])
+             | lifecycle.debian_vm_names(c.state))
     _need(_name_key(name) not in {_name_key(v) for v in known}, 'fresh-name-required')
     _need(checkpoint['stage_stamps'] == _stage_stamps(c), 'deferred-stage-changed')
     return checkpoint
@@ -518,14 +552,19 @@ def resume(payload, *, state_dir=None, tart_home=None):
                              user_vpn_configuration_supplied=True)
         try:
             with (c.jobdir / 'vpn-worker.log').open('x') as log:
-                subprocess.Popen(['/usr/bin/python3', '-B', str(HERE / 'oneclick.py'), '--worker', c.job_id,
-                                  '--lock-fd', str(fd), '--state-dir', str(c.state), '--tart-home', str(c.tart_home), '--resume-vpn'],
-                                 env=c.env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                 start_new_session=True, close_fds=True, pass_fds=(fd,))
+                proc = subprocess.Popen(['/usr/bin/python3', '-B', str(HERE / 'oneclick.py'), '--worker', c.job_id,
+                                         '--lock-fd', str(fd), '--state-dir', str(c.state), '--tart-home', str(c.tart_home), '--resume-vpn'],
+                                        env=c.env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                        start_new_session=True, close_fds=True, pass_fds=(fd,))
         except Exception:
-            _job_update(c, 'failed', 'VPN 续接未能启动；暂存盘保留，不会自动重试。',
+            try:
+                vpn_store.release_configuration(c.state, details['vpn_configuration_id'], c.job_id)
+            except Exception:
+                pass
+            _job_update(c, 'failed', 'VPN 续接未能启动；已释放本次绑定的配置，暂存盘保留，不会自动重试。',
                         recovery_required=True, failed_phase=RESUME_QUEUED, failure_code='vpn-worker-start-failed')
             raise OneClickError('vpn-worker-start-failed') from None
+        _reap_worker(proc)
         return result
     finally:
         os.close(fd)
@@ -684,32 +723,119 @@ class NativeServices:
               and request['memory_gib'] * 1024**3 >= info['minimumMemorySize'], 'selected-resources-below-image-minimum')
         _need(_stamp(image) == before, 'ipsw-changed-during-inspection')
         registry.write_private(c.jobdir / 'image-inspection.json', info)
+        # Persist stage_path BEFORE creating the staging directory so any crash
+        # during creation or restore is always tracked for recovery.
+        update('installing', '恢复全新系统：零网卡、零共享、零 socket；不创建账号或跳过首次设置。', 0,
+               stage_path=str(c.stage))
         registry.private_dir(c.stage.parent.parent)
         registry.safe_path(c.stage.parent, False).mkdir(mode=0o700)
         registry.safe_path(c.stage, False).mkdir(mode=0o700)
         registry.sync_directory(c.stage.parent.parent)
-        update('installing', '恢复全新系统：零网卡、零共享、零 socket；不创建账号或跳过首次设置。', 0,
-               stage_path=str(c.stage))
         command = [str(self.installer), '--create', '--directory', str(c.stage), '--ipsw', str(image),
                    '--cpu', str(request['cpu']), '--memory-gib', str(request['memory_gib']),
                    '--disk-gib', str(request['disk_gib'])]
         complete = False
+        started = time.monotonic()
+        last_progress = started
+
+        def _handle_line(line):
+            nonlocal complete, last_progress
+            try:
+                event = json.loads(line)
+            except ValueError:
+                return
+            if type(event) is not dict:
+                return
+            last_progress = time.monotonic()
+            if event.get('event') == 'complete' and type(event.get('schemaVersion')) is int and event['schemaVersion'] == 1:
+                complete = True
+            percent = event.get('percent')
+            if type(percent) in (int, float) and math.isfinite(percent) and 0 <= percent <= 100:
+                update('installing', '正在恢复全新 macOS；尚未普通开机。', percent / 100)
+
+        def _check_watchdogs():
+            _need(not _STOP_REQUESTED, 'apple-restore-cancelled')
+            now = time.monotonic()
+            _need(now - started <= RESTORE_TIMEOUT_SECONDS, 'apple-restore-timeout')
+            _need(now - last_progress <= RESTORE_STALL_TIMEOUT_SECONDS, 'apple-restore-stalled')
+
+        proc = None
+        waited = False
         with (c.jobdir / 'installer.log').open('x') as log:
+            # Never leak build.lock fd to CleanVMInstaller: close_fds=True without pass_fds.
             proc = subprocess.Popen(command, env=c.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=log, text=True, pass_fds=(c.lock_fd,))
-            for line in proc.stdout:
+                                    stderr=log, text=True, close_fds=True)
+            try:
+                stdout = proc.stdout
+                if hasattr(stdout, 'fileno'):
+                    fd = stdout.fileno()
+                    buf = bytearray()
+                    while True:
+                        _check_watchdogs()
+                        try:
+                            readable, _, _ = select.select([fd], [], [], 1.0)
+                        except InterruptedError:
+                            continue
+                        if not readable:
+                            if getattr(proc, 'poll', lambda: None)() is not None:
+                                # Drain any remaining unread bytes after exit.
+                                chunk = os.read(fd, 65536)
+                                if chunk:
+                                    buf.extend(chunk)
+                                break
+                            continue
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        while True:
+                            nl = buf.find(b'\n')
+                            if nl < 0:
+                                break
+                            raw_line = bytes(buf[:nl + 1])
+                            del buf[:nl + 1]
+                            _handle_line(raw_line.decode('utf-8', errors='replace'))
+                            _check_watchdogs()
+                    if buf:
+                        _handle_line(bytes(buf).decode('utf-8', errors='replace'))
+                else:
+                    for line in stdout:
+                        _check_watchdogs()
+                        _handle_line(line)
+                _check_watchdogs()
+                remaining = max(1.0, RESTORE_TIMEOUT_SECONDS - (time.monotonic() - started))
                 try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if type(event) is not dict:
-                    continue
-                if event.get('event') == 'complete' and type(event.get('schemaVersion')) is int and event['schemaVersion'] == 1:
-                    complete = True
-                percent = event.get('percent')
-                if type(percent) in (int, float) and math.isfinite(percent) and 0 <= percent <= 100:
-                    update('installing', '正在恢复全新 macOS；尚未普通开机。', percent / 100)
-            _need(proc.wait() == 0 and complete, 'apple-restore-not-complete')
+                    rc = proc.wait(timeout=remaining)
+                except TypeError:
+                    rc = proc.wait()
+                except subprocess.TimeoutExpired:
+                    raise OneClickError('apple-restore-timeout') from None
+                waited = True
+                _need(rc == 0 and complete, 'apple-restore-not-complete')
+            finally:
+                if proc is not None and not waited:
+                    try:
+                        if getattr(proc, 'poll', lambda: None)() is None:
+                            if hasattr(proc, 'terminate'):
+                                proc.terminate()
+                            try:
+                                proc.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                if hasattr(proc, 'kill'):
+                                    proc.kill()
+                                try:
+                                    proc.wait(timeout=5)
+                                except TypeError:
+                                    proc.wait()
+                            except TypeError:
+                                proc.wait()
+                    except ProcessLookupError:
+                        pass
+                if proc is not None and hasattr(proc.stdout, 'close'):
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
         _need(_stamp(image) == before, 'ipsw-changed-during-restore')
         lifecycle.verify_install_output(c.stage, request)
         _require_reviewed_restore_build(registry.read_private(c.stage / '.clean-vm-installer.complete.json'))
@@ -831,7 +957,7 @@ def _new_identity(stage, vm_root):
     _need(type(config) is dict and type(config.get('ecid')) is str and type(config.get('macAddress')) is str,
           'invalid-new-vm-identity')
     for entry in vm_root.iterdir():
-        if not entry.is_dir():
+        if entry.is_symlink() or not entry.is_dir():
             continue
         peer = registry.safe_path(entry / 'config.json', False)
         if not peer.exists():
@@ -877,16 +1003,32 @@ def _rename_exclusive(source, destination):
 
 
 def _require_detached(image):
-    from offline_volume import parse_plist
+    image = registry.safe_path(Path(image))
+    target_stat = image.stat()
+    target_id = (target_stat.st_dev, target_stat.st_ino)
     r = subprocess.run(['/usr/bin/hdiutil', 'info', '-plist'], stdin=subprocess.DEVNULL,
                        capture_output=True, timeout=30, env=_env(registry.HOME, image.parents[3]))
     _need(r.returncode == 0 and len(r.stdout) <= 4 * MIB, 'disk-detach-could-not-be-confirmed')
-    inventory = parse_plist(r.stdout)
+    try:
+        inventory = plistlib.loads(r.stdout, fmt=plistlib.FMT_XML)
+    except Exception:
+        raise OneClickError('invalid-disk-attachment-inventory') from None
     _need(type(inventory) is dict, 'invalid-disk-attachment-inventory')
     rows = inventory.get('images')
     _need(type(rows) is list and all(type(row) is dict and type(row.get('image-path')) is str for row in rows),
           'invalid-disk-attachment-inventory')
-    _need(all(Path(row['image-path']).resolve() != image for row in rows), 'publication-disk-still-attached')
+    for row in rows:
+        raw_path = Path(row['image-path'])
+        try:
+            resolved = raw_path.resolve()
+        except OSError:
+            resolved = raw_path
+        _need(resolved != image, 'publication-disk-still-attached')
+        try:
+            row_stat = raw_path.stat()
+        except OSError:
+            continue
+        _need((row_stat.st_dev, row_stat.st_ino) != target_id, 'publication-disk-still-attached')
 
 
 def _publication_acceptance(c, request):
@@ -938,7 +1080,8 @@ def publish_fresh(c, request, update):
             shares = registry.read_private(shares_path, {'version': 1, 'vms': {}})
             _need(type(shares) is dict and set(shares) == {'version', 'vms'} and type(shares['version']) is int
                   and shares['version'] == 1 and type(shares['vms']) is dict, 'invalid-share-registry')
-            _need(not any(_name_key(n) == key for n in set(registry.LEGACY_NAMES) | set(reg['vms']) | set(shares['vms'])),
+            _need(not any(_name_key(n) == key for n in set(registry.LEGACY_NAMES) | set(reg['vms'])
+                          | set(shares['vms']) | lifecycle.debian_vm_names(c.state)),
                   'registered-name-exists')
             reg['vms'][request['name']] = {'environment_id': c.job_id}
             reg['retired'] = [n for n in reg['retired'] if n != request['name']]
@@ -1068,7 +1211,8 @@ def execute(context, *, services=None):
             _need(stored.bound_job == c.job_id, 'unclaimed-vpn-configuration')
             _need(not stored.summary['normalization_required'] or d.get('acknowledge_normalization') is True,
                   'explicit-normalization-consent-required')
-        known = names_on_disk(c.tart_home) | set(registry.load_registry(c.state / 'registry.json')['vms'])
+        known = (names_on_disk(c.tart_home) | set(registry.load_registry(c.state / 'registry.json')['vms'])
+                 | lifecycle.debian_vm_names(c.state))
         checked = validated_request({k: v for k, v in d.items() if k in KEYS}, known, host_memory=_host_memory())
         _need(dict(checked, id=c.job_id) == d, 'stored-request-changed')
         update('preflight', '核对全新名称、空间与显式配置；不读取宿主 VPN 资料。')
@@ -1154,7 +1298,7 @@ def archive_failed(payload, *, state_dir=None, tart_home=None):
             raise OneClickError('lifecycle-lock-busy') from None
         current_path = state / 'build-current.json'
         raw = registry.read_private(current_path)
-        job = lifecycle.status(state_dir=state, tart_home=home)
+        job = lifecycle.status(state_dir=state, tart_home=home, lock_held_by_caller=True)
         _need(type(raw) is dict and type(job) is dict and raw.get('id') == job.get('id') == payload['job_id'],
               'archive-job-not-current')
         _need(raw.get('mode') == MODE and job.get('mode') == MODE, 'archive-preinstall-only')
@@ -1204,6 +1348,22 @@ def archive_failed(payload, *, state_dir=None, tart_home=None):
             record = dict(raw, archived_at=_now())
             registry.write_private(archived, record)
             _need(registry.read_private(archived) == record, 'archive-record-readback-failed')
+        # Clean up any leftover plaintext Clash profile staged inside this failed jobdir.
+        installers_dir = jobdir / 'installers'
+        if os.path.lexists(str(installers_dir)):
+            inst_info = installers_dir.lstat()
+            if (stat.S_ISDIR(inst_info.st_mode) and not stat.S_ISLNK(inst_info.st_mode)
+                    and inst_info.st_uid == os.getuid()):
+                profile_path = installers_dir / INSTALLERS_PROFILE
+                try:
+                    prof_info = profile_path.lstat()
+                except FileNotFoundError:
+                    prof_info = None
+                if (prof_info is not None and stat.S_ISREG(prof_info.st_mode)
+                        and not stat.S_ISLNK(prof_info.st_mode)
+                        and prof_info.st_uid == os.getuid() and prof_info.st_nlink == 1):
+                    os.unlink(str(profile_path))
+                    registry.sync_directory(installers_dir)
         os.unlink(str(registry.safe_path(current_path)))
         registry.sync_directory(state)
         return {'ok': True, 'job_id': payload['job_id'], 'name': job['name'], 'stage_retained': os.path.lexists(stage)}
@@ -1212,6 +1372,10 @@ def archive_failed(payload, *, state_dir=None, tart_home=None):
 
 
 def main():
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = False
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
+    signal.signal(signal.SIGINT, _handle_stop_signal)
     parser = argparse.ArgumentParser()
     parser.add_argument('--worker', required=True)
     parser.add_argument('--lock-fd', type=int, required=True)

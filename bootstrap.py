@@ -29,17 +29,20 @@ def running_info(*, required_version=None, required_star=False, required_debian=
         info=json.loads(path.read_text())
         if type(info) is not dict:return None
         if info.get('app')!='gold-vm-manager' or type(info.get('port')) is not int or info['port']!=PORT:return None
-        if type(info.get('pid')) is not int or info['pid']<=1 or not isinstance(info.get('token'),str):return None
+        if type(info.get('pid')) is not int or info['pid']<=1 or not isinstance(info.get('token'),str) or not info['token']:return None
+        if not isinstance(info.get('instance'),str) or not info['instance']:return None
         os.kill(info['pid'],0)
         if required_source is not None:
             argv = process_identity.arguments(info['pid'])
             if argv[1:2] != [str(required_source / 'manager.py')]:return None
         base='http://127.0.0.1:'+str(PORT)
-        req=Request(base+'/api/state',headers={'Authorization':'Bearer '+info['token'],'Origin':base})
+        # Handshake via /api/health + instance check so a stuck/unavailable Tart binary
+        # never blocks launching the App or Debian control plane.
+        req=Request(base+'/api/health',headers={'Origin':base})
         with OPENER.open(req,timeout=3) as response:data=json.load(response)
-        if type(data) is not dict or type(data.get('app')) is not dict:return None
-        if data.get('ok') is not True or data['app'].get('name')!='Gold VM Manager':return None
-        if required_version is not None and data['app'].get('version') != required_version:return None
+        if type(data) is not dict or data.get('ok') is not True:return None
+        if data.get('app')!='gold-vm-manager' or data.get('instance')!=info['instance']:return None
+        if required_version is not None and data.get('version') != required_version:return None
         if required_debian and not (isinstance(data.get('capabilities'), dict) and data['capabilities'].get('debian_vz') is True):return None
         if required_star:
             req=Request(base+'/api/project-star',headers={'Authorization':'Bearer '+info['token'],'Origin':base})
@@ -47,6 +50,25 @@ def running_info(*, required_version=None, required_star=False, required_debian=
             if type(feature) is not dict or feature.get('ok') is not True or feature.get('repository')!='wbw20000/gold-vm-manager':return None
         return info
     except (OSError,ValueError,URLError):return None
+
+
+def _port_conflict_message():
+    base='http://127.0.0.1:'+str(PORT)
+    try:
+        req=Request(base+'/api/health',headers={'Origin':base})
+        with OPENER.open(req,timeout=2) as response:data=json.load(response)
+        if isinstance(data,dict) and data.get('app')=='gold-vm-manager':
+            old_ver=data.get('version') or 'unknown'
+            return (
+                f'Port {PORT} is already in use by an older or mismatched Gold VM Manager controller '
+                f'(version {old_ver}, expected {CONTROLLER_VERSION}); close it normally before using this version'
+            )
+    except (OSError,ValueError,URLError):
+        pass
+    return (
+        f'Port {PORT} is already in use by another program (not Gold VM Manager); '
+        'stop the conflicting local service before launching Gold VM Manager'
+    )
 
 
 def main():
@@ -62,7 +84,7 @@ def main():
         try:
             test.bind(('127.0.0.1',PORT))
         except OSError:
-            raise SystemExit('Port 18765 is already in use by a different controller or process; close it normally before using this version')
+            raise SystemExit(_port_conflict_message())
         finally:test.close()
         logpath=STATE/'controller.log'
         if logpath.is_symlink():raise SystemExit('Unsafe controller log path')

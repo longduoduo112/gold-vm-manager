@@ -643,6 +643,57 @@ class HostArtifactTests(unittest.TestCase):
         self.assertFalse(hasattr(artifacts, 'resume'))
         self.assertFalse(hasattr(artifacts, 'resume_artifact'))
 
+    def test_old_pin_and_damaged_cache_entries_are_skipped_for_upgrades(self):
+        # Create an old-version pin entry that sorts BEFORE any newly downloaded UUID.
+        old_attempt = 'podman-installer-' + '0' * 32
+        old_dir = self.cache / old_attempt
+        self.cache.mkdir(mode=0o700, exist_ok=True)
+        old_dir.mkdir(mode=0o700)
+        old_receipt = {
+            'spec_key': 'podman-installer', 'spec_sha256': '1' * 64, 'version': '5.0.0',
+            'artifact_path': str(old_dir / 'old-installer.pkg'),
+            'receipt_path': str(old_dir / 'receipt.json'),
+            'acceptance_path': str(old_dir / 'accepted.json'),
+            'attempt_id': old_attempt, 'size_bytes': 10, 'sha256': '2' * 64,
+            'source_kind': 'download', 'source_url': 'https://github.com/old',
+            'final_host': 'github.com', 'hash_provenance': 'publisher-github-release-digest',
+            'device': 1, 'inode': 1, 'mtime_ns': 1, 'schema': 1,
+            'digest_verified': True, 'quarantine_ensured': False,
+            'native_execution_approved': False, 'binary_verification_performed': False,
+            'apple_restore_validation_performed': False,
+        }
+        for name, val in (('receipt.json', old_receipt),
+                          ('accepted.json', dict(old_receipt, quarantine_ensured=True))):
+            p = old_dir / name
+            p.write_text(json.dumps(val))
+            p.chmod(0o600)
+        # Also add a corrupt/truncated JSON cache entry sorting early.
+        bad_dir = self.cache / ('podman-installer-' + '0' * 31 + '1')
+        bad_dir.mkdir(mode=0o700)
+        for name in ('receipt.json', 'accepted.json'):
+            p = bad_dir / name
+            p.write_text('{truncated')
+            p.chmod(0o600)
+        # cached() returns False cleanly instead of crashing, and acquire() downloads the new pin.
+        self.assertFalse(artifacts.cached('podman-installer', self.cache))
+        fresh = self.acquire()
+        self.assertEqual(fresh.spec_sha256, SPEC.spec_sha256)
+        # Now cached() skips the old & damaged entries and finds the new valid entry!
+        self.assertTrue(artifacts.cached('podman-installer', self.cache))
+        self.build.reset_mock()
+        reused = self.acquire()
+        self.assertEqual(reused, fresh)
+        self.build.assert_not_called()
+
+    def test_guest_app_explicit_proxy_handler_ignores_ambient_bypass(self):
+        import guest_app_artifacts
+        for proxy in ('http://127.0.0.1:8080', 'http://[::1]:8080'):
+            handler = guest_app_artifacts._ExplicitProxyHandler({'https': proxy})
+            req = urllib.request.Request('https://downloads.claude.ai/releases/darwin/universal/1.0.0/Claude-' + 'a' * 40 + '.zip')
+            with mock.patch('urllib.request.proxy_bypass', side_effect=AssertionError('must not consult NO_PROXY')):
+                handler.proxy_open(req, proxy, 'https')
+            self.assertEqual(req.host, urllib.parse.urlsplit(proxy).netloc)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -165,7 +165,13 @@
       Array.isArray(s.protocols) && s.protocols.length > 0 && s.protocols.every(p => PROTOCOLS.includes(p)) && Array.isArray(s.warnings) && typeof s.normalization_required === 'boolean', '本机服务未返回有效的私有节点校验凭据。');
     return { id: result.configuration_id, expires: now + Math.min(3600, result.expires_in_seconds) * 1000, normalization: s.normalization_required };
   }
-  function defaultSave(document, content, filename, mime) {
+  async function defaultSave(document, content, filename, mime) {
+    const view = document?.defaultView || (typeof window === 'object' ? window : globalThis);
+    const bridge = view?.webkit?.messageHandlers?.saveYamlTemplate;
+    if (typeof bridge?.postMessage === 'function') {
+      await bridge.postMessage({ content, filename });
+      return;
+    }
     const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a'); link.href = url; link.download = filename;
@@ -465,7 +471,7 @@
         summary.replaceChildren(node('strong', '', mode === 'vm' ? `已沿用「${source}」的 ${counts}` : `已私有保存 ${counts}`),
           node('p', '', mode === 'vm' ? '与那台 VM 是同一组节点和端点，已重新核对，未连接 VPN。改选节点来源后须重新校验。'
             : '仅通过格式与端点校验，未连接 VPN。最终确认只发送不透明配置编号；修改输入后须重新校验。'));
-        const list = node('ul'); s.warnings.slice(0, 32).forEach(w => list.append(node('li', '', WARNINGS[w] || '另有固定策略变更，请重新核对输入支持范围。'))); summary.append(list);
+        const list = node('ul'); s.warnings.slice(0, 32).forEach(w => list.append(node('li', '', (typeof w === 'string' && Object.hasOwn(WARNINGS, w)) ? WARNINGS[w] : '另有固定策略变更，请重新核对输入支持范围。'))); summary.append(list);
       } catch (_) {
         if (!stillValidating()) return;
         invalidate('校验未完成，未获得可用的配置编号。');
@@ -484,7 +490,7 @@
         need(bytes(content) <= MAX_BYTES, '样例过大。');
         const filename = 'preinstall-node-example.' + (kind === 'yaml' ? 'yaml' : 'json');
         const mime = kind === 'yaml' ? 'text/yaml;charset=utf-8' : 'application/json;charset=utf-8';
-        if (saveExample) saveExample(content, filename, mime); else defaultSave(document, content, filename, mime);
+        if (saveExample) await saveExample(content, filename, mime); else await defaultSave(document, content, filename, mime);
       } catch (_) { showError('固定非秘密样例暂不可用；不会下载你的实际配置。'); }
       finally { busy = false; update(); }
     }
@@ -523,5 +529,5 @@
     invalidate(); update();
     return { open, openResume, update, validate, downloadExample, checkCapabilities };
   }
-  return { mount, fieldSubmission, submission, nodeSources, createPayload, resumePayload, isWaitingVpnJob, validateResponse, MAX_BYTES, PROTOCOLS, APPS };
+  return { mount, fieldSubmission, submission, nodeSources, createPayload, resumePayload, isWaitingVpnJob, validateResponse, defaultSave, MAX_BYTES, PROTOCOLS, APPS };
 });

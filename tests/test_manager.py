@@ -21,6 +21,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+REAL_THREAD = threading.Thread
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -80,6 +82,8 @@ class ControllerTests(PrivateFixture):
         self.start_patch(patch.multiple(m, HOME=self.home, STATE_DIR=self.state_dir,
             CONFIG_PATH=self.config_path, VM_ROOT=self.vm_root, VM_BASES=self.bases,
             TART=self.root / 'fake-tart'))
+        self.start_patch(patch.multiple(m.managed_registry, HOME=self.home, STATE_DIR=self.state_dir,
+            REGISTRY_PATH=self.state_dir / 'registry.json'))
         self.start_patch(patch.multiple(m.shares_lib, HOST_HOME=self.home, STATE_DIR=self.state_dir,
             CONFIG_PATH=self.config_path, MANAGER_SOURCE_DIR=self.home / 'manager-source',
             MANAGER_INSTALL_DIR=self.home / 'Manager.app', MANAGER_EXTRA_DIRS=(),
@@ -954,7 +958,7 @@ class ControllerTests(PrivateFixture):
         self.controller._run.side_effect = None
         self.controller._run.return_value = SimpleNamespace(returncode=0, stdout='', stderr='')
         self.assertTrue(self.controller.reveal({'vm': 'gold', 'share_id': 'project-1'})['ok'])
-        self.controller._run.assert_called_once_with(['/usr/bin/open', str(self.project)])
+        self.controller._run.assert_called_once_with(['/usr/bin/open', '-R', str(self.project)])
 
     def test_malformed_global_config_fails_closed_without_overwrite(self):
         malformed = ('{', '{"version":1,"version":1,"vms":{}}', '{"version":NaN,"vms":{}}', '[]', '{"version":true,"vms":{}}', '{"version":1,"vms":{"other":{"shares":[]}}}', '{"version":1,"vms":{},"unknown":true}')
@@ -1000,6 +1004,60 @@ class ControllerTests(PrivateFixture):
         self.write_json(self.config_path, {'version': 1, 'vms': {}})
         self.config_path.chmod(0o644)
         self.denied(m.Controller, code='unsafe_config')
+
+    def test_m12_event_uses_independent_lock_and_degrades_on_write_error(self):
+        # Holding self.lock on main thread MUST NOT block event() on another thread!
+        done = threading.Event()
+        with self.controller.lock:
+            t = REAL_THREAD(target=lambda: (self.controller.event('gold', 'test', 'nonblocking'), done.set()))
+            t.start()
+            self.assertTrue(done.wait(timeout=2.0), 'event() must not deadlock/block on self.lock')
+            t.join(timeout=2.0)
+        self.assertEqual(self.controller.events[0]['message'], 'nonblocking')
+
+        # Symlinked or unwritable events.jsonl degrades to stderr without raising 500.
+        events_path = self.state_dir / 'events.jsonl'
+        events_path.unlink(missing_ok=True)
+        other = self.root / 'external-events.jsonl'
+        other.write_text('', encoding='utf-8')
+        events_path.symlink_to(other)
+        buf = io.StringIO()
+        with patch.object(m.sys, 'stderr', buf):
+            self.controller.event('gold', 'test', 'degraded-write')
+        self.assertIn('events.jsonl', buf.getvalue())
+        self.assertEqual(self.controller.events[0]['message'], 'degraded-write')
+
+    def test_mac_m09_build_job_exposes_active_and_terminal_flags(self):
+        # Active preinstall job
+        self.controller.build_status = Mock(return_value={
+            'id': 'a' * 32, 'mode': 'preinstall', 'name': 'active-vm', 'phase': 'installing', 'pid': 123,
+        })
+        b_active = self.controller.state()['build_job']
+        self.assertIs(b_active['active'], True)
+        self.assertIs(b_active['terminal'], False)
+
+        # Terminal failed job
+        self.controller.build_status = Mock(return_value={
+            'id': 'a' * 32, 'mode': 'preinstall', 'name': 'failed-vm', 'phase': 'failed',
+        })
+        b_term = self.controller.state()['build_job']
+        self.assertIs(b_term['active'], False)
+        self.assertIs(b_term['terminal'], True)
+
+    def test_pause_uses_inventory_tart_instead_of_hardcoded_tart(self):
+        portable_tart = self.state_dir / 'tools' / 'tart-tool-fixture' / 'tart'
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+        self.controller._run = Mock(side_effect=fake_run)
+        self.inventory['gold']['State'] = 'suspended'
+        with patch.object(self.controller, '_inventory_tart', return_value=portable_tart):
+            self.controller._perform('gold', 'pause')
+        self.assertEqual(calls, [[str(portable_tart), 'suspend', 'gold']])
+        self.assertEqual(self.controller.errors, {})
 
 
 class FakeController:
@@ -1116,6 +1174,12 @@ class HTTPSecurityTests(unittest.TestCase):
         status, result, _ = self.request('/api/health')
         self.assertEqual(status, 200)
         self.assertTrue(result['ok'])
+        self.assertEqual(result['app'], m.APP)
+        self.assertEqual(result['version'], m.VERSION)
+        self.assertEqual(result['instance'], 'unit-test-instance')
+        self.assertIsInstance(result.get('capabilities'), dict)
+        self.assertIs(result['capabilities'].get('debian_vz'), True)
+        self.assertTrue(all(type(v) is bool for v in result['capabilities'].values()))
         self.assertNotIn('token', result)
         self.assertNotIn('path', result)
         self.assertEqual(self.fake.calls, [])
@@ -1369,16 +1433,18 @@ class BootstrapTests(PrivateFixture):
         self.assertEqual(b.CONTROLLER_VERSION, m.VERSION)
         info = self.info()
         self.kill.side_effect = None
-        self.response({'ok': True, 'app': {'name': 'Gold VM Manager', 'version': m.VERSION}})
+        self.response({'ok': True, 'app': 'gold-vm-manager', 'version': m.VERSION, 'instance': info['instance'],
+                       'capabilities': {'debian_vz': True}})
         self.assertEqual(b.running_info(required_version=b.CONTROLLER_VERSION), info)
         for stale in ('1.3.0', '1.5.0'):
-            self.response({'ok': True, 'app': {'name': 'Gold VM Manager', 'version': stale}})
+            self.response({'ok': True, 'app': 'gold-vm-manager', 'version': stale, 'instance': info['instance']})
             self.assertIsNone(b.running_info(required_version=b.CONTROLLER_VERSION))
 
     def test_star_build_does_not_silently_reuse_an_older_controller(self):
         info = self.info()
         self.kill.side_effect = None
-        identity = {'ok': True, 'app': {'name': 'Gold VM Manager', 'version': m.VERSION}}
+        identity = {'ok': True, 'app': 'gold-vm-manager', 'version': m.VERSION, 'instance': info['instance'],
+                    'capabilities': {'debian_vz': True}}
         from contextlib import closing
         def replies(feature):
             self.opener.open.side_effect = [closing(io.BytesIO(json.dumps(value).encode()))
@@ -1404,11 +1470,11 @@ class BootstrapTests(PrivateFixture):
     def test_running_info_verifies_authenticated_state_without_proxy(self):
         info = self.info()
         self.kill.side_effect = None
-        self.response({'ok': True, 'app': {'name': 'Gold VM Manager'}})
+        self.response({'ok': True, 'app': 'gold-vm-manager', 'version': m.VERSION, 'instance': info['instance'],
+                       'capabilities': {'debian_vz': True}})
         self.assertEqual(b.running_info(), info)
         request = self.opener.open.call_args.args[0]
-        self.assertEqual(request.full_url, 'http://127.0.0.1:' + str(b.PORT) + '/api/state')
-        self.assertEqual(request.get_header('Authorization'), 'Bearer bootstrap-unit-test-token')
+        self.assertEqual(request.full_url, 'http://127.0.0.1:' + str(b.PORT) + '/api/health')
         self.assertEqual(request.get_header('Origin'), 'http://127.0.0.1:' + str(b.PORT))
         self.kill.assert_called_once_with(12345, 0)
         self.popen.assert_not_called()
@@ -1424,9 +1490,10 @@ class BootstrapTests(PrivateFixture):
         self.run.assert_not_called()
 
     def test_malformed_or_wrong_http_identity_fails_closed(self):
-        self.info()
+        info = self.info()
         self.kill.side_effect = None
-        for value in ([], {'ok': True, 'app': []}, {'ok': True, 'app': {'name': 'Unverified app'}}, {'ok': False}):
+        for value in ([], {'ok': True, 'app': []}, {'ok': True, 'app': 'unverified-app', 'instance': info['instance']},
+                      {'ok': True, 'app': 'gold-vm-manager', 'instance': 'wrong-instance'}, {'ok': False}):
             with self.subTest(value=value):
                 self.response(value)
                 self.assertIsNone(b.running_info())
@@ -1434,12 +1501,22 @@ class BootstrapTests(PrivateFixture):
         self.run.assert_not_called()
 
     def test_fixed_port_and_real_integer_pid_are_required(self):
-        for changes in ({'port': b.PORT + 1}, {'port': str(b.PORT)}, {'pid': True}, {'pid': 1}, {'token': None}):
+        for changes in ({'port': b.PORT + 1}, {'port': str(b.PORT)}, {'pid': True}, {'pid': 1}, {'token': None}, {'instance': ''}):
             with self.subTest(changes=changes):
                 self.info(**changes)
                 self.assertIsNone(b.running_info())
         self.kill.assert_not_called()
         self.opener.open.assert_not_called()
+
+    def test_port_conflict_distinguishes_older_controller_from_other_process(self):
+        self.response({'ok': True, 'app': 'gold-vm-manager', 'version': '1.6.0'})
+        msg_old = b._port_conflict_message()
+        self.assertIn('older or mismatched Gold VM Manager', msg_old)
+        self.assertIn('1.6.0', msg_old)
+
+        self.opener.open.side_effect = OSError('connection refused')
+        msg_other = b._port_conflict_message()
+        self.assertIn('another program', msg_other)
 
 
 if __name__ == '__main__':

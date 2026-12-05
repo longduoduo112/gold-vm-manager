@@ -30,6 +30,36 @@ REAL_VERIFY_BACKEND = runtime._verified_backend
 REAL_PRESERVE_QUARANTINE = runtime._preserve_quarantine
 
 
+class _InodeQuarantines(dict):
+    """Test xattr map that follows files across atomic directory renames like real macOS xattrs."""
+    def __init__(self, initial=None):
+        super().__init__()
+        self._by_inode = {}
+        if initial:
+            for k, v in initial.items():
+                self[k] = v
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if os.path.lexists(key):
+            self._by_inode[os.lstat(key).st_ino] = value
+
+    def __getitem__(self, key):
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        if os.path.lexists(key):
+            ino = os.lstat(key).st_ino
+            if ino in self._by_inode:
+                return self._by_inode[ino]
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix='gold-preinstall-runtime-')).resolve()
@@ -56,7 +86,7 @@ class RuntimeTests(unittest.TestCase):
         self.vpn = parse_submission({'input_mode': 'fields', 'nodes': [{
             'type': 'trojan', 'server': '8.8.8.8', 'port': 443,
             'password': SECRET, 'sni': 'vpn.example.com'}]})
-        self.quarantines = {str(self.backend): Q}
+        self.quarantines = _InodeQuarantines({str(self.backend): Q})
         self.jobs = 0
         # Scoped source helper injection only. Production digest constants stay intact.
         self.pin = self.stack.enter_context(mock.patch.object(runtime, '_verified_backend', side_effect=self.fixture_backend))
@@ -708,10 +738,12 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(tuple(endpoints), self.vpn.endpoints)
         self.assertEqual(runtime._private_config(config, endpoints), self.meta()['private_config_sha256'])
         self.assertEqual({path.name: (path.stat().st_ino, path.stat().st_mtime_ns) for path in self.base.iterdir()}, before)
-        # First setup finished, sources due for a refresh: the nodes can still be read back.
-        self.assertTrue(runtime.finish_first_setup(self.base))
+        # Uses validate_environment_for_refresh (not stricter launch check) while profile is present.
         with mock.patch.object(runtime, 'validate_environment', side_effect=AssertionError('the launch check is stricter')):
             self.assertEqual(self.read_saved_profile()[0], self.vpn.private_config)
+        # Once first setup finishes, the plaintext Clash profile is removed from installers.
+        self.assertTrue(runtime.finish_first_setup(self.base))
+        self.assertFalse((self.base / runtime.INSTALLERS_NAME / self.PROFILE).exists())
         self.run.assert_not_called()
         self.spawn.assert_not_called()
 
@@ -976,6 +1008,8 @@ class RuntimeTests(unittest.TestCase):
         temp_parent = Path('/tmp').resolve(strict=True)
         directory = Path(tempfile.mkdtemp(prefix='goldnet-test-', dir=str(temp_parent)))
         def cleanup_directory():
+            if not os.path.lexists(str(directory)):
+                return
             self.assertEqual(directory.resolve(strict=True), directory)
             self.assertEqual(directory.parent, temp_parent)
             self.assertTrue(directory.name.startswith('goldnet-test-'))
@@ -1243,6 +1277,184 @@ class RuntimeTests(unittest.TestCase):
                 self.prepare()
         self.assertNotIn(SECRET, repr(raised.exception))
         self.assertTrue(raised.exception.__suppress_context__)
+
+    def test_prepare_environment_failure_cleans_partial_and_allows_clean_retry(self):
+        installers = self.new_installers()
+        orig_write = runtime._write
+        def fail_on_env(path, raw, mode=0o600):
+            if path.name == 'environment.json':
+                raise OSError('disk full during prepare')
+            return orig_write(path, raw, mode)
+        with mock.patch.object(runtime, '_write', side_effect=fail_on_env):
+            with self.assertRaisesRegex(runtime.RuntimePreparationError, 'runtime-preparation-failed'):
+                self.prepare(installers=installers)
+        # Neither base nor any .partial-* directory should remain; installers was restored.
+        self.assertFalse(self.base.exists())
+        self.assertFalse([p for p in self.base.parent.iterdir() if '.partial-' in p.name])
+        self.assertTrue(installers.is_dir())
+        # Retry succeeds without hitting destination-must-be-new.
+        result = self.prepare(installers=installers)
+        self.assertEqual(result['base'], str(self.base))
+
+    def test_refresh_requires_exclusive_run_lock(self):
+        import fcntl
+        self.signed_environment_with_older_code()
+        lock_path = self.base / 'run.lock'
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(runtime.RuntimePreparationError, 'environment-in-use'):
+                runtime.refresh_sources(self.base)
+        finally:
+            os.close(fd)
+        self.assertTrue(runtime.refresh_sources(self.base))
+        self.assertFalse([p.name for p in self.base.iterdir() if p.name.startswith('.')])
+
+    def test_tart_binding_caches_hash_by_stat_key(self):
+        runtime._TART_BINDING_CACHE.clear()
+        with mock.patch.object(runtime, '_read', wraps=runtime._read) as reader:
+            first = runtime._tart_binding(self.tart)
+            second = runtime._tart_binding(self.tart)
+        self.assertEqual(first, second)
+        self.assertEqual(reader.call_count, 1)
+        # Mutating the tart binary invalidates the cache immediately.
+        self.tart.write_bytes(b'updated tart fixture bytes')
+        third = runtime._tart_binding(self.tart)
+        self.assertNotEqual(third['sha256'], first['sha256'])
+
+    def test_launcher_enobufs_tolerated_no_services_flag_control_cache_and_cleanup(self):
+        import errno
+        vpn = parse_submission({'input_mode': 'fields', 'nodes': [{
+            'type': 'hysteria2', 'server': '8.8.8.8', 'port': 443,
+            'password': SECRET, 'sni': 'vpn.example.com'}]})
+        self.backend.chmod(0o700)
+        self.prepare(private_config=vpn.private_config, endpoints=vpn.endpoints)
+        # local_control mtime cache check
+        control = self.base / 'control.json'
+        control.write_text(json.dumps({'drop_proxy': True}))
+        control.chmod(0o600)
+        with mock.patch.object(launcher, 'BASE', self.base):
+            launcher._LOCAL_CONTROL_CACHE = None
+            with mock.patch.object(launcher.json, 'loads', wraps=json.loads) as jl:
+                self.assertEqual(launcher.local_control(False), (False, True))
+                self.assertEqual(launcher.local_control(False), (False, True))
+                self.assertEqual(jl.call_count, 1)
+            control.unlink()
+        # ENOBUFS tolerance in relay loop + no --services + timeout=60 on tart list + run dir cleanup
+        self.run.side_effect = None
+        self.run.return_value = SimpleNamespace(stdout=json.dumps([
+            {'Name': self.name, 'Source': 'local', 'Running': False, 'State': 'stopped'}]))
+        plan = SimpleNamespace(shares=[], arguments=[], record_launch=mock.Mock())
+        temp_parent = Path('/tmp').resolve(strict=True)
+        directory = Path(tempfile.mkdtemp(prefix='goldnet-enobufs-', dir=str(temp_parent)))
+        self.addCleanup(lambda: shutil.rmtree(str(directory)) if os.path.lexists(str(directory)) else None)
+        mac_guest = bytes.fromhex('02aabbccddee')
+        mac_gateway = bytes.fromhex('5a94efe40cdd')
+        guest_ip, remote_ip = socket.inet_aton('192.168.127.2'), socket.inet_aton('8.8.8.8')
+        payload = b'enobufs-test'
+        udp = struct.pack('!HHHH', 43123, 443, 8 + len(payload), 0) + payload
+        ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), 0, 0x4000, 64, 17, 0, guest_ip, remote_ip)
+        csum = sum(struct.unpack('!10H', ip))
+        csum = (csum & 0xffff) + (csum >> 16)
+        csum = (csum & 0xffff) + (csum >> 16)
+        pkt = mac_gateway + mac_guest + b'\x08\x00' + ip[:10] + struct.pack('!H', 0xffff ^ csum) + ip[12:] + udp
+        gv_argv = []
+        child_polls = [None, None, 0]
+        backend = SimpleNamespace(pid=9001, poll=lambda: None)
+        child = SimpleNamespace(pid=9002, poll=lambda: child_polls.pop(0) if child_polls else 0)
+        class EnobufsBackendSock:
+            def __init__(self, real):
+                self._real = real
+                self.send_calls = 0
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+            def send(self, data):
+                if data == b'VFKT':
+                    return self._real.send(data)
+                self.send_calls += 1
+                raise OSError(errno.ENOBUFS, 'No buffer space available')
+        wrapped_backend = []
+        real_socket_cls = socket.socket
+        def fake_socket(*args, **kwargs):
+            s = real_socket_cls(*args, **kwargs)
+            if args == (socket.AF_UNIX, socket.SOCK_DGRAM) and not kwargs:
+                w = EnobufsBackendSock(s)
+                wrapped_backend.append(w)
+                return w
+            return s
+        with ExitStack() as local:
+            backend_peer = local.enter_context(real_socket_cls(socket.AF_UNIX, socket.SOCK_DGRAM))
+            real_sel = local.enter_context(selectors.DefaultSelector())
+            guest_peer = {}
+            def spawn(argv, **kwargs):
+                if argv[0] == str(self.base / 'gvproxy-darwin'):
+                    gv_argv.extend(argv)
+                    backend_peer.bind(str(directory / 'gv.sock'))
+                    return backend
+                (vm_fd,) = kwargs['pass_fds']
+                peer = local.enter_context(real_socket_cls(socket.AF_UNIX, socket.SOCK_DGRAM, fileno=os.dup(vm_fd)))
+                backend_peer.recvfrom(32)
+                peer.send(pkt)
+                guest_peer['s'] = peer
+                return child
+            self.spawn.side_effect = spawn
+            with mock.patch.object(launcher, 'BASE', self.base), \
+                    mock.patch.object(sys, 'argv', ['launcher.py', '--acknowledge-reviewed-unsigned-backend']), \
+                    mock.patch.object(runtime_shares, 'prepare_vm_shares', return_value=plan), \
+                    mock.patch.object(launcher.tempfile, 'mkdtemp', return_value=str(directory)), \
+                    mock.patch.object(launcher.signal, 'signal'), \
+                    mock.patch.object(launcher.socket, 'socket', side_effect=fake_socket), \
+                    mock.patch.object(launcher.selectors, 'DefaultSelector', return_value=real_sel), \
+                    mock.patch.object(launcher, 'stop_process'):
+                rc = launcher.main()
+        self.assertEqual(rc, 0)
+        self.assertNotIn('--services', gv_argv)
+        self.assertEqual(self.run.call_args.kwargs.get('timeout'), 60)
+        self.assertGreaterEqual(wrapped_backend[0].send_calls, 1)
+        status = json.loads((self.base / 'status.json').read_text())
+        self.assertEqual(status['state'], 'guest-exited')
+        self.assertFalse(os.path.lexists(str(directory)))
+
+    def test_deploy_rebuild_update_blocked_and_mounted_dmg_fallback(self):
+        import deploy_rebuild_update
+        import guest_app_artifacts
+        import offline_payload
+        with self.assertRaises(SystemExit) as caught:
+            deploy_rebuild_update.main()
+        self.assertEqual(str(caught.exception), 'obsolete: use install_app.py to build and install a signed app bundle')
+        # mounted_dmg: attach uses timeout=600, fallback detaches mountpoint on timeout without masking primary error.
+        dmg = self.root / 'fixture.dmg'
+        dmg.write_bytes(b'fixture dmg bytes')
+        dmg.chmod(0o600)
+        digest = hashlib.sha256(dmg.read_bytes()).hexdigest()
+        manifest = guest_app_artifacts.freeze_manifest(
+            product='ccbaga', version='1.0.0',
+            artifact_url='https://github.com/liseami/CCBaga/releases/download/v1.0.0/CCBaga-1.0.0-macos-arm64.dmg',
+            known_sha256=digest)
+        receipt = guest_app_artifacts.DownloadReceipt(
+            manifest.artifact_key, str(dmg), digest, dmg.stat().st_size, True, 'github.com')
+        empty_images = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<plist version="1.0"><dict><key>images</key><array/></dict></plist>'
+        )
+        calls = []
+        def fake_dmg_run(argv, **kwargs):
+            calls.append((argv, kwargs.get('timeout')))
+            if argv[:2] == ['/usr/bin/hdiutil', 'attach']:
+                raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
+            if argv[:2] == ['/usr/bin/hdiutil', 'detach']:
+                return SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
+            return SimpleNamespace(returncode=0, stdout=empty_images, stderr=b'')
+        recorder = offline_payload.Recorder(self.root / 'dmg-evidence', run=fake_dmg_run)
+        with mock.patch.object(offline_payload.os.path, 'ismount', return_value=True):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                with offline_payload.mounted_dmg(manifest, receipt, self.root / 'dmg-mount', recorder):
+                    pass
+        attach_calls = [c for c in calls if c[0][:2] == ['/usr/bin/hdiutil', 'attach']]
+        detach_calls = [c for c in calls if c[0][:2] == ['/usr/bin/hdiutil', 'detach']]
+        self.assertEqual(attach_calls[0][1], 600)
+        self.assertEqual(len(detach_calls), 1)
+        self.assertEqual(detach_calls[0][0][-1], str(self.root / 'dmg-mount'))
 
 
 if __name__ == '__main__':

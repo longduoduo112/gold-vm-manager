@@ -15,7 +15,9 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import stat
+import time
 import uuid
 
 import error_codes
@@ -64,6 +66,8 @@ _REQUIRED_INTERFACES = ('exclusive_lifecycle_lock', 'reviewed_ipsw_restore_input
                         'verified_tart_runtime', 'verified_gvproxy_runtime',
                         'fresh_guest_disk_lifecycle')
 _ID = re.compile(r'[0-9a-f]{32}\Z')
+_MAX_RETAINED_ATTEMPT_AGE_SECONDS = 7 * 24 * 3600
+_PRUNE_TRIGGER_COUNT = 32
 
 
 class MaterialPreparationError(ValueError):
@@ -461,11 +465,102 @@ class MaterialManager:
             raise MaterialPreparationError('material-cache-miss') from None
         for _, attempt_id in sorted(candidates, reverse=True)[:tries]:
             try:
-                return self.load(attempt_id)
+                materials = self.load(attempt_id)
+                try:
+                    self.prune_stale_attempts(keep_attempt_id=attempt_id)
+                except Exception:
+                    pass
+                return materials
             except MaterialPreparationError:
                 continue
         self.last_attempt_id = None
         raise MaterialPreparationError('material-cache-miss')
+
+    def _remove_owned_attempt(self, attempt):
+        attempts_dir = _directory(self.root / 'attempts')
+        attempt = _directory(attempt)
+        _need(attempt.parent == attempts_dir and _ID.fullmatch(attempt.name) is not None, 'invalid-attempt-id')
+        before = attempt.lstat()
+        def _onerror(_err):
+            raise MaterialPreparationError('unsafe-attempt-tree')
+        for folder, dirs, files in os.walk(str(attempt), followlinks=False, onerror=_onerror):
+            for name in dirs + files:
+                info = (Path(folder) / name).lstat()
+                _need(info.st_dev == before.st_dev and info.st_uid == os.getuid(), 'unsafe-attempt-tree')
+        after = attempt.lstat()
+        _need((before.st_dev, before.st_ino) == (after.st_dev, after.st_ino), 'attempt-changed')
+        shutil.rmtree(str(attempt))
+        _sync(attempts_dir)
+
+    def _prune_locked(self, *, keep_attempt_id=None, max_age_seconds=_MAX_RETAINED_ATTEMPT_AGE_SECONDS,
+                      max_retained=_PRUNE_TRIGGER_COUNT, now=None):
+        """Remove over-age failed/old-manifest owned attempts (and excess attempts) under lock.
+
+        Every candidate must pass HMAC ownership verification via attempt.json
+        against this store's record_key and store_id. Foreign or unverified
+        directories are never touched.
+        """
+        attempts_dir = _directory(self.root / 'attempts')
+        current_manifests = [m.manifest_sha256 for m in self.manifests]
+        now_ts = time.time() if now is None else now
+        owned = []
+        with os.scandir(attempts_dir) as entries:
+            for entry in entries:
+                if _ID.fullmatch(entry.name) is None or not entry.is_dir(follow_symlinks=False):
+                    continue
+                if entry.name == keep_attempt_id:
+                    continue
+                try:
+                    attempt = _directory(attempts_dir / entry.name)
+                    start = self._record_read(attempt / 'attempt.json')
+                    if (type(start) is not dict or start.get('schema') != SCHEMA
+                            or start.get('store_id') != self.store['store_id']
+                            or start.get('attempt_id') != entry.name):
+                        continue
+                except Exception:
+                    continue  # Unowned, tampered, or foreign attempt: never delete.
+                is_failed = os.path.lexists(attempt / 'failure.json')
+                is_complete = os.path.lexists(attempt / 'complete.json')
+                is_old_manifest = start.get('manifest_sha256') != current_manifests
+                mtimes = []
+                for marker in ('complete.json', 'failure.json', 'attempt.json'):
+                    try:
+                        mtimes.append((attempt / marker).lstat().st_mtime)
+                    except OSError:
+                        pass
+                mtime = max(mtimes) if mtimes else attempt.lstat().st_mtime
+                eligible = is_failed or is_old_manifest or not is_complete
+                owned.append((eligible, mtime, attempt))
+        removed = 0
+        remaining = []
+        for eligible, mtime, attempt in owned:
+            if eligible and (now_ts - mtime) > max_age_seconds:
+                try:
+                    self._remove_owned_attempt(attempt)
+                    removed += 1
+                    continue
+                except Exception:
+                    pass
+            remaining.append((eligible, mtime, attempt))
+        # Also keep total attempt count well below load_reusable()'s 256 scan limit.
+        total = len(remaining) + (1 if keep_attempt_id else 0)
+        if total > max_retained:
+            # Prefer pruning failed/interrupted/old-manifest attempts before older valid ones, oldest first.
+            remaining.sort(key=lambda item: (0 if item[0] else 1, item[1]))
+            excess = total - max_retained
+            for _, _, attempt in remaining[:excess]:
+                try:
+                    self._remove_owned_attempt(attempt)
+                    removed += 1
+                except Exception:
+                    continue
+        return removed
+
+    def prune_stale_attempts(self, *, keep_attempt_id=None, max_age_seconds=_MAX_RETAINED_ATTEMPT_AGE_SECONDS,
+                             max_retained=_PRUNE_TRIGGER_COUNT, now=None):
+        with self._lock():
+            return self._prune_locked(keep_attempt_id=keep_attempt_id, max_age_seconds=max_age_seconds,
+                                      max_retained=max_retained, now=now)
 
     def prepare(self) -> tuple[Material, ...]:
         """Fresh attempt only. Returns the exact complete tuple[Material, ...].
@@ -529,6 +624,10 @@ class MaterialManager:
                 materials = self._reconstruct(attempt, complete)
                 self._checkpoint('committing')
                 self._record(attempt / 'complete.json', complete)
+                try:
+                    self._prune_locked(keep_attempt_id=attempt_id)
+                except Exception:
+                    pass
                 self._notify('prepared')
                 return materials
             except BaseException as error:

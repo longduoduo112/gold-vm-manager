@@ -124,6 +124,18 @@ def validate_disk_gib(value):
     return value
 
 
+def debian_vm_names(state_dir=None):
+    """Return VM names registered in the Debian engine to prevent cross-engine name collisions."""
+    state = STATE if state_dir is None else Path(state_dir)
+    path = state / 'debian-registry.json'
+    if not os.path.lexists(str(path)):
+        return set()
+    data = registry.read_private(path, {'version': 1, 'vms': {}})
+    if type(data) is not dict or data.get('version') != 1 or type(data.get('vms')) is not dict:
+        raise ValueError('Debian 虚拟机注册表无效，无法核对跨引擎重名')
+    return set(data['vms'])
+
+
 def validated_request(payload, known_names, host_cpu=None, host_memory=None):
     keys = {'mode', 'source_vm', 'name', 'cpu', 'memory_gib', 'disk_gib', 'ipsw', 'confirm_name', 'acknowledge_erase', 'acknowledge_setup', 'setup_profile', 'acknowledge_offline'}
     if type(payload) is not dict or set(payload) - keys: raise ValueError('新建请求格式错误')
@@ -131,6 +143,8 @@ def validated_request(payload, known_names, host_cpu=None, host_memory=None):
     if d.get('mode') not in ('create', 'rebuild', OFFLINE_MODE): raise ValueError('请选择新建、彻底重建或离线验证')
     offline = d['mode'] == OFFLINE_MODE
     registry.validate_name(d.get('name'))
+    if any(existing.casefold() == d['name'].casefold() for existing in debian_vm_names()):
+        raise ValueError('此名称已被 Debian 虚拟机使用；不会跨引擎重名')
     if offline:
         if {'source_vm', 'confirm_name', 'acknowledge_erase', 'setup_profile'} & set(d):
             raise ValueError('离线验证仅限全新名称，不能指定旧 VM、删除确认或设置资料')
@@ -177,7 +191,7 @@ def source_identity(name):
 
 def validate_destination(d, values):
     name, old = d['name'], d['source_vm']
-    for existing in values:
+    for existing in set(values) | debian_vm_names():
         if existing.casefold() == name.casefold() and existing != old:
             raise ValueError('此名称已存在；不会覆盖其他 VM')
     target = VM_ROOT / name
@@ -382,7 +396,7 @@ def finalize_replaced_download(state_dir, tart_home):
     return result
 
 
-def status(*, state_dir=None, tart_home=None):
+def status(*, state_dir=None, tart_home=None, lock_held_by_caller: bool = False):
     state = STATE if state_dir is None else Path(state_dir)
     path = state / 'build-current.json'
     d = registry.read_private(path, None)
@@ -406,16 +420,19 @@ def status(*, state_dir=None, tart_home=None):
     if isinstance(preinstall, dict) and preinstall.get('active') is True:
         # This opt-in operation holds the lifecycle lock across all disk access.
         # A stale active flag must not permit a new job or an overwrite retry.
+        # When the caller already holds build.lock exclusively, no offline
+        # preinstall process can possibly still hold it; skip self-flock probe.
         offline_lock_held = False
-        lock_fd = None
-        try:
-            lock_fd = os.open(str(registry.safe_path(state / 'build.lock')), os.O_RDONLY | os.O_NOFOLLOW)
-            try: fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError: offline_lock_held = True
-        except (OSError, ValueError):
-            pass
-        finally:
-            if lock_fd is not None: os.close(lock_fd)
+        if not lock_held_by_caller:
+            lock_fd = None
+            try:
+                lock_fd = os.open(str(registry.safe_path(state / 'build.lock')), os.O_RDONLY | os.O_NOFOLLOW)
+                try: fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError: offline_lock_held = True
+            except (OSError, ValueError):
+                pass
+            finally:
+                if lock_fd is not None: os.close(lock_fd)
         if not offline_lock_held:
             d = dict(d, phase='interrupted', recovery_required=True,
                      offline_preinstall=dict(preinstall, active=False),
@@ -463,7 +480,7 @@ def start(payload, known_names):
         try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: raise ValueError('已有新建/重建任务进行中，请等待完成') from None
         finalize_replaced_download(STATE, TART_HOME)
-        old = status()
+        old = status(lock_held_by_caller=True)
         if old and old.get('recovery_required'): raise ValueError('上次替换事务需要人工恢复，未开始新任务')
         if waiting_for_vpn(old): raise ValueError('请先完成已暂存 VM 的 VPN 配置')
         if is_active(old): raise ValueError('已有任务正在运行')
@@ -709,6 +726,8 @@ def _commit_locked(d, stage, base, update):
             control_socket_identity = stale_control_socket(old)
             check_tree(old, control_socket_identity=control_socket_identity)
         if target.exists() and target != old: raise ValueError('目标名称已被占用，未覆盖')
+        if any(existing.casefold() == d['name'].casefold() for existing in debian_vm_names()):
+            raise ValueError('目标名称已被 Debian 虚拟机使用，未覆盖')
         reg = registry.load_registry()
         shares_path = STATE / 'config.json'
         shares = registry.read_private(shares_path, {'version': 1, 'vms': {}})

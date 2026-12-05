@@ -468,6 +468,53 @@ def store_saved(state_dir, private_config, endpoints, *, now=None):
     return _issue(state_dir, normalized.private_config, normalized.endpoints, summary, now)
 
 
+def _unlink_verified(state, fd, name, expected_info):
+    _same_root(state, fd)
+    entry = _entry(fd, name)
+    _private_file(entry)
+    _need(_snapshot(entry) == _snapshot(expected_info), _UNSAFE_FILE)
+    os.unlink(name, dir_fd=fd)
+
+
+def _purge_locked(state, fd, *, expired_unbound=True, target_bindings=frozenset(), now_ts=None):
+    if now_ts is None:
+        now_ts = _clock(None)
+    removed = 0
+    for name in sorted(os.listdir(fd)):
+        if not name.endswith('.json'):
+            continue
+        config_id = name[:-5]
+        if not _opaque_id(config_id):
+            continue
+        try:
+            record, initial = _read_record(fd, name)
+        except (VPNStoreError, OSError):
+            continue
+        if (type(record) is not dict or set(record) != _RECORD_KEYS
+                or type(record.get('version')) is not int or record['version'] != _VERSION
+                or record.get('configuration_id') != config_id
+                or record.get('consent') != _CONSENT):
+            continue
+        try:
+            _check_digest(record['record_digest'], _record_digest(record))
+            created = _timestamp(record['created_unix'])
+        except VPNStoreError:
+            continue
+        bound = record['bound_job']
+        should_remove = False
+        if bound is None:
+            if expired_unbound and (now_ts - created) > MAX_AGE_SECONDS:
+                should_remove = True
+        elif _opaque_id(bound) and bound in target_bindings:
+            should_remove = True
+        if should_remove:
+            _unlink_verified(state, fd, name, initial)
+            removed += 1
+    if removed:
+        os.fsync(fd)
+    return removed
+
+
 def _issue(state_dir, private_config, endpoints, summary, now):
     with _private_io(), _locked_root(state_dir, create=True, exclusive=True) as (state, fd):
         ident = uuid.uuid4().hex
@@ -506,3 +553,46 @@ def claim_configuration(state_dir, configuration_id, job_id, *, now=None):
         record['bound_job'] = job_id
         _publish_record(state, fd, name, record, previous=previous)
         return replace(value, bound_job=job_id)
+
+
+def release_configuration(state_dir, ticket_id, job_id, *, now=None):
+    """Release and delete a ticket only when currently bound to job_id."""
+    name = _ticket_name(ticket_id)
+    _job_id(job_id)
+    with _private_io(), _locked_root(state_dir, exclusive=True) as (state, fd):
+        record, previous = _read_record(fd, name)
+        value = _decode_ticket(record, ticket_id, now)
+        _need(value.bound_job == job_id, _BINDING if value.bound_job else '网络配置尚未绑定任务')
+        _unlink_verified(state, fd, name, previous)
+        os.fsync(fd)
+        return True
+
+
+def purge(state_dir, *, expired_unbound=True, vm_ids=(), terminal_jobs=(), now=None):
+    """Safely purge expired unbound tickets and tickets bound to explicitly supplied deleted vm_ids/terminal_jobs.
+
+    Never deletes active/unlisted bound tickets. Strictly checks root lock and inode identity.
+    """
+    _need(type(expired_unbound) is bool, _INVALID_RECORD)
+    target_bindings = set()
+    for group in (vm_ids, terminal_jobs):
+        for ident in group:
+            _need(_opaque_id(ident), '创建任务编号无效')
+            target_bindings.add(ident)
+    now_ts = _clock(now)
+    with _private_io():
+        state = Path(state_dir)
+        _need(state.anchor == '/' and state.name and '..' not in state.parts, _UNSAFE_DIR)
+        try:
+            with _locked_root(state_dir, create=False, exclusive=True) as (checked_state, fd):
+                return _purge_locked(
+                    checked_state, fd,
+                    expired_unbound=expired_unbound,
+                    target_bindings=frozenset(target_bindings),
+                    now_ts=now_ts,
+                )
+        except FileNotFoundError:
+            # Store directory has not been created yet; nothing to purge.
+            if not os.path.lexists(str(state / 'vpn-inputs')):
+                return 0
+            raise

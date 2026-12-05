@@ -946,3 +946,81 @@ test('an already verified system image is announced instead of asking for a path
 test('the page offers only VMs that kept an installers folder as node sources', () => {
   assert.match(appSource, /nodeSources: \(state\?\.vms \|\| \[\]\)\.filter\(\(vm\) => vm\.preinstalled\?\.installers_share === true\)\.map\(\(vm\) => vm\.id\)/);
 });
+
+test('buildActive prioritizes backend active flag and covers all fallback active phases', () => {
+  const sandbox = { state: {}, preinstallBusy: false };
+  vm.createContext(sandbox);
+  vm.runInContext(declaration('buildActive'), sandbox);
+  // Backend boolean active takes priority over phase heuristics
+  sandbox.state.build_job = { mode: 'preinstall', phase: 'unknown_future_phase', active: true };
+  assert.equal(sandbox.buildActive(), true);
+  sandbox.state.build_job = { mode: 'preinstall', phase: 'queued', active: false };
+  assert.equal(sandbox.buildActive(), false);
+  // Fallback covers all active phases when active boolean is omitted
+  for (const phase of ['preinstalling', 'configuring_vpn', 'awaiting_system_authorization', 'verifying', 'awaiting_offline_preinstall']) {
+    sandbox.state.build_job = { mode: 'preinstall', phase, published: false };
+    assert.equal(sandbox.buildActive(), true, phase);
+  }
+  sandbox.state.build_job = { mode: 'offline_validate', phase: 'awaiting_offline_preinstall', offline_preinstall: { active: false } };
+  assert.equal(sandbox.buildActive(), false);
+});
+
+test('dictionary lookups in app.js use Object.hasOwn and never leak Object.prototype properties', () => {
+  const sandbox = { STATE_LABELS: { running: '运行中' }, vmBusy: () => false };
+  vm.createContext(sandbox);
+  vm.runInContext(appSource.match(/^  function stateLabel\(.*$/m)[0], sandbox);
+  assert.equal(sandbox.stateLabel({ state: 'running' }), '运行中');
+  assert.equal(sandbox.stateLabel({ state: 'toString' }), '未知状态');
+  assert.equal(sandbox.stateLabel({ state: 'constructor' }), '未知状态');
+  assert.equal(sandbox.stateLabel({ state: '__proto__' }), '未知状态');
+
+  const protoJob = renderFailedJob({ id: JOB_ID, mode: 'preinstall', name: 'p1', phase: 'constructor', failed_phase: 'toString', failure_code: 'valueOf' });
+  assert.doesNotMatch(protoJob.text, /function Object|native code/);
+  assert.match(protoJob.text, /constructor/);
+  assert.match(appSource, /Object\.hasOwn\(labels, d\.phase\)/);
+  assert.match(appSource, /Object\.hasOwn\(messages, d\.code\)/);
+});
+
+test('defaultSave prefers native saveYamlTemplate bridge and falls back to Blob download', async () => {
+  const doc = fixtureDOM();
+  const sent = [];
+  doc.defaultView = {
+    webkit: {
+      messageHandlers: {
+        saveYamlTemplate: {
+          postMessage: async payload => { sent.push(payload); return true; },
+        },
+      },
+    },
+  };
+  await ui.defaultSave(doc, 'proxies: []\n', 'preinstall-node-example.yaml', 'text/yaml;charset=utf-8');
+  assert.deepEqual(sent, [{ content: 'proxies: []\n', filename: 'preinstall-node-example.yaml' }]);
+  assert.equal(doc.body.children.length, 0);
+
+  // Without native bridge, fall back to anchor Blob download
+  const browserDoc = fixtureDOM();
+  browserDoc.defaultView = {};
+  let clickedHref = '';
+  let clickedDownload = '';
+  const origCreate = browserDoc.createElement.bind(browserDoc);
+  browserDoc.createElement = tag => {
+    const el = origCreate(tag);
+    el.click = () => { clickedHref = el.href; clickedDownload = el.download; };
+    return el;
+  };
+  const origCreateObj = URL.createObjectURL;
+  const origRevokeObj = URL.revokeObjectURL;
+  const revoked = [];
+  URL.createObjectURL = () => 'blob:test-yaml-url';
+  URL.revokeObjectURL = u => revoked.push(u);
+  try {
+    await ui.defaultSave(browserDoc, 'proxies: []\n', 'preinstall-node-example.yaml', 'text/yaml;charset=utf-8');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  } finally {
+    URL.createObjectURL = origCreateObj;
+    URL.revokeObjectURL = origRevokeObj;
+  }
+  assert.equal(clickedHref, 'blob:test-yaml-url');
+  assert.equal(clickedDownload, 'preinstall-node-example.yaml');
+  assert.deepEqual(revoked, ['blob:test-yaml-url']);
+});

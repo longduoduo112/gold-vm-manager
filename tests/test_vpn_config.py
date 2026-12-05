@@ -565,5 +565,143 @@ class TemplateTests(unittest.TestCase):
             vpn.parse_submission(payload)
 
 
+class W3StoreAndMaterialsRegressionTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory(prefix='gold-w3-vpn-test-')
+        self.root = Path(self.tmp.name).resolve(strict=True)
+        self.state = self.root / 'state'
+        self.state.mkdir(mode=0o700)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _submit(self, now):
+        import vpn_store
+        return vpn_store.store_submission(
+            self.state, {'input_mode': 'fields', 'nodes': [node('tuic')]}, now=now)['configuration_id']
+
+    def test_vpn_store_purge_and_release_configuration(self):
+        import vpn_store
+        t0 = 1700000000.0
+        # Clock rollback stays strictly fail-closed per existing StoreTests contract.
+        tid_skew = self._submit(now=t0)
+        with self.assertRaises(vpn_store.VPNStoreError):
+            vpn_store.load_configuration(self.state, tid_skew, now=t0 - 1)
+
+        # Create unbound tickets and bound tickets at t0, then advance past expiry to test purge().
+        tid_expired = self._submit(now=t0)
+        tid_active = self._submit(now=t0)
+        tid_vm = self._submit(now=t0)
+        tid_term = self._submit(now=t0)
+        active_job = '1' * 32
+        deleted_vm = '2' * 32
+        terminal_job = '3' * 32
+        vpn_store.claim_configuration(self.state, tid_active, active_job, now=t0)
+        vpn_store.claim_configuration(self.state, tid_vm, deleted_vm, now=t0)
+        vpn_store.claim_configuration(self.state, tid_term, terminal_job, now=t0)
+
+        t_later = t0 + vpn_store.MAX_AGE_SECONDS + 10
+        # purge() removes expired unbound (tid_skew + tid_expired) + listed vm_ids + terminal_jobs,
+        # while NEVER deleting the unlisted active bound ticket!
+        removed = vpn_store.purge(self.state, expired_unbound=True,
+                                  vm_ids=(deleted_vm,), terminal_jobs=(terminal_job,), now=t_later)
+        self.assertEqual(removed, 4)
+        self.assertEqual(vpn_store.load_configuration(self.state, tid_active, job_id=active_job, now=t_later).bound_job, active_job)
+        for gone in (tid_skew, tid_expired, tid_vm, tid_term):
+            with self.assertRaises(vpn_store.VPNStoreError):
+                vpn_store.load_configuration(self.state, gone, now=t_later)
+
+        # release_configuration() refuses unbound or wrong job_id, deletes exact match.
+        tid_fresh = self._submit(now=t_later)
+        with self.assertRaises(vpn_store.VPNStoreError):
+            vpn_store.release_configuration(self.state, tid_fresh, active_job, now=t_later)
+        with self.assertRaises(vpn_store.VPNStoreError):
+            vpn_store.release_configuration(self.state, tid_active, '4' * 32, now=t_later)
+        self.assertTrue(vpn_store.release_configuration(self.state, tid_active, active_job, now=t_later))
+        with self.assertRaises(vpn_store.VPNStoreError):
+            vpn_store.load_configuration(self.state, tid_active, job_id=active_job, now=t_later)
+
+        # Explicit purge() cleans expired unbound tickets without mutating during _issue().
+        t_later2 = t_later + vpn_store.MAX_AGE_SECONDS + 5
+        tid_new = self._submit(now=t_later2)
+        self.assertTrue((self.state / 'vpn-inputs' / (tid_fresh + '.json')).exists())
+        self.assertEqual(vpn_store.purge(self.state, expired_unbound=True, now=t_later2), 1)
+        self.assertFalse((self.state / 'vpn-inputs' / (tid_fresh + '.json')).exists())
+        self.assertTrue((self.state / 'vpn-inputs' / (tid_new + '.json')).exists())
+
+    def test_preinstall_materials_prunes_overage_hmac_owned_attempts_only(self):
+        import os
+        import preinstall_materials as pm
+        mat_root = self.root / 'materials'
+        mat_root.mkdir(mode=0o700)
+        mgr = pm.MaterialManager(mat_root)
+        # Create an over-age HMAC-verified failed attempt owned by this store.
+        old_failed_id = 'a' * 32
+        old_failed = mat_root / 'attempts' / old_failed_id
+        old_failed.mkdir(mode=0o700)
+        mgr._record(old_failed / 'attempt.json', mgr._start(old_failed_id))
+        mgr._record(old_failed / 'failure.json', dict(mgr._start(old_failed_id), status='failed-retained'))
+        # Create an over-age foreign/unverified directory (invalid HMAC) that MUST NOT be deleted.
+        foreign_id = 'b' * 32
+        foreign_dir = mat_root / 'attempts' / foreign_id
+        foreign_dir.mkdir(mode=0o700)
+        (foreign_dir / 'attempt.json').write_text('{"data":{},"hmac_sha256":"' + '0' * 64 + '"}')
+        (foreign_dir / 'attempt.json').chmod(0o600)
+        # Age both beyond 7 days.
+        ancient = 1000.0
+        for p in (old_failed / 'attempt.json', old_failed / 'failure.json', foreign_dir / 'attempt.json'):
+            os.utime(str(p), (ancient, ancient))
+        removed = mgr.prune_stale_attempts(now=ancient + pm._MAX_RETAINED_ATTEMPT_AGE_SECONDS + 10)
+        self.assertEqual(removed, 1)
+        self.assertFalse(old_failed.exists())
+        self.assertTrue(foreign_dir.exists())
+
+    def test_github_star_api_version_and_unlocked_poll(self):
+        import github_star as g
+        import threading
+        # API version header must be 2022-11-28.
+        from unittest.mock import Mock
+        resp = Mock(status=204)
+        resp.read.return_value = b''
+        resp.__enter__ = Mock(return_value=resp)
+        resp.__exit__ = Mock(return_value=False)
+        with patch.object(g, 'build_opener') as build:
+            build.return_value.open.return_value = resp
+            g.request_github('PUT', g.STAR_URL, access_token='ghu_' + 'A' * 32)
+            req = build.return_value.open.call_args.args[0]
+            self.assertEqual(req.get_header('X-github-api-version'), '2022-11-28')
+
+        # poll() runs network request outside self.lock so concurrent cancel() does not block and prevents PUT.
+        now = [10]
+        calls = []
+        service_ref = []
+        def request(method, url, fields=None, access_token=None):
+            calls.append((method, url))
+            if url == g.DEVICE_URL:
+                return 200, {'device_code': 'd' * 40, 'user_code': 'ABCD-EFGH',
+                             'verification_uri': g.VERIFY_URL, 'expires_in': 900, 'interval': 5}
+            if url == g.TOKEN_URL:
+                # Acquire service.lock from another thread to prove poll() released it during I/O.
+                acquired = []
+                def probe():
+                    if service_ref[0].lock.acquire(blocking=False):
+                        acquired.append(True)
+                        service_ref[0].lock.release()
+                        service_ref[0].cancel(flow_id)
+                t = threading.Thread(target=probe)
+                t.start(); t.join(timeout=5)
+                self.assertEqual(acquired, [True])
+                return 200, {'access_token': 'ghu_' + 'B' * 32}
+            raise AssertionError('cancelled flow must not issue PUT star')
+        svc = g.StarService(lambda: {}, lambda _: None, client_id='Iv1.fixture', request=request, clock=lambda: now[0])
+        service_ref.append(svc)
+        flow_id = svc.start()['flow_id']
+        now[0] += 5
+        result = svc.poll(flow_id)
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertEqual(calls, [('POST', g.DEVICE_URL), ('POST', g.TOKEN_URL)])
+
+
 if __name__ == '__main__':
     unittest.main()

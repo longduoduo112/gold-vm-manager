@@ -134,6 +134,12 @@ public final class GuestInitializationDriver {
         finish(.cancelled, token: generation)
     }
 
+    public func cancelAndWait() async {
+        let running = task
+        cancel()
+        await running?.value
+    }
+
     private func finish(_ result: Result, token: UUID) {
         guard token == generation else { return }
         generation = UUID()
@@ -815,11 +821,27 @@ public final class GuestInitializationDriver {
         try event(code, down: false)
         try await delay(0.012)
     }
+    private func releaseModifierBestEffort(_ modifier: CGKeyCode) {
+        guard let t = target,
+              let app = NSRunningApplication(processIdentifier: t.pid), !app.isTerminated,
+              app.executableURL?.standardizedFileURL.path == Self.tartPath,
+              app.launchDate == t.launchDate,
+              let source = CGEventSource(stateID: .privateState),
+              let e = CGEvent(keyboardEventSource: source, virtualKey: modifier, keyDown: false) else { return }
+        e.flags = []
+        e.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(t.pid))
+        e.postToPid(t.pid)
+    }
     private func chord(_ code: CGKeyCode, modifier: CGKeyCode, flags: CGEventFlags) async throws {
         try event(modifier, down: true, flags: flags)
+        var modifierReleased = false
+        defer {
+            if !modifierReleased { releaseModifierBestEffort(modifier) }
+        }
         try event(code, down: true, flags: flags)
         try event(code, down: false, flags: flags)
         try event(modifier, down: false)
+        modifierReleased = true
         try await delay(0.012)
     }
     private func screenPoint(_ normalized: CGPoint) throws -> CGPoint {

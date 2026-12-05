@@ -122,7 +122,7 @@ private func openDirectory(_ path: String, protected: Bool) throws -> Int32 {
             if protected {
                 let info = try statFD(fd)
                 guard (info.st_uid == getuid() || info.st_uid == 0), info.st_mode & 0o022 == 0 else {
-                    throw fail("unsafe_directory", "Staging ancestors must be root/user owned and not group/world writable.")
+                    throw fail("unsafe_directory", "Directory ancestors must be root/user owned and not group/world writable.")
                 }
             }
         }
@@ -141,16 +141,25 @@ private final class LocalImage {
         let parts = try components(path)
         let parent = "/" + parts.dropLast().joined(separator: "/")
         let parentFD: Int32
-        if parent == "/" { parentFD = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
-        else { parentFD = try openDirectory(parent, protected: false) }
+        if parent == "/" {
+            parentFD = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        } else {
+            parentFD = try openDirectory(parent, protected: true)
+        }
         guard parentFD >= 0 else { throw fail("unsafe_ipsw", "Cannot open IPSW parent.") }
         defer { close(parentFD) }
+        let parentInfo = try statFD(parentFD)
+        guard (parentInfo.st_uid == getuid() || parentInfo.st_uid == 0), parentInfo.st_mode & 0o022 == 0 else {
+            throw fail("unsafe_directory", "IPSW parent directory must be root/user owned and not group/world writable.")
+        }
         let opened = openat(parentFD, parts.last!, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard opened >= 0 else { throw fail("unsafe_ipsw", "IPSW must be an accessible local regular file, not a symlink.") }
         do {
             let info = try statFD(opened)
-            guard info.st_mode & S_IFMT == S_IFREG, info.st_size > 0, info.st_mode & 0o022 == 0 else {
-                throw fail("unsafe_ipsw", "IPSW must be a nonempty regular file, not group/world writable.")
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_size > 0,
+                  (info.st_uid == getuid() || info.st_uid == 0),
+                  info.st_mode & 0o022 == 0 else {
+                throw fail("unsafe_ipsw", "IPSW must be a nonempty root/user-owned regular file, not group/world writable.")
             }
             guard flock(opened, LOCK_SH | LOCK_NB) == 0 else { throw fail("ipsw_busy", "IPSW is exclusively locked.") }
             fd = opened
@@ -294,6 +303,47 @@ private final class ProgressReporter {
 }
 
 @MainActor
+private final class TerminationCoordinator {
+    static let shared = TerminationCoordinator()
+    private var terminated = false
+    private weak var activeReporter: ProgressReporter?
+    private var activeObservation: NSKeyValueObservation?
+    private var activeInstaller: VZMacOSInstaller?
+
+    func register(installer: VZMacOSInstaller, reporter: ProgressReporter, observation: NSKeyValueObservation) {
+        activeInstaller = installer
+        activeReporter = reporter
+        activeObservation = observation
+        if terminated { cancelActive() }
+    }
+
+    func clear() {
+        activeObservation?.invalidate()
+        activeObservation = nil
+        activeReporter = nil
+        activeInstaller = nil
+    }
+
+    private func cancelActive() {
+        activeReporter?.active = false
+        activeObservation?.invalidate()
+        activeObservation = nil
+        activeInstaller?.progress.cancel()
+        activeInstaller = nil
+        activeReporter = nil
+    }
+
+    func handleSIGTERM() {
+        guard !terminated else { return }
+        terminated = true
+        cancelActive()
+        emit(["event": "error", "code": "terminated", "message": "Installation cancelled by SIGTERM; any partial staging output remains quarantined."])
+        fflush(stdout)
+        exit(143)
+    }
+}
+
+@MainActor
 private func imageJSON(_ image: VZMacOSRestoreImage, event: String) -> [String: Any] {
     let version = image.operatingSystemVersion
     let requirements = image.mostFeaturefulSupportedConfiguration
@@ -388,7 +438,9 @@ private func create(_ options: Options, image: VZMacOSRestoreImage, local: Local
         let fraction = progress.fractionCompleted
         Task { @MainActor in reporter.report(fraction) }
     }
+    TerminationCoordinator.shared.register(installer: installer, reporter: reporter, observation: observation)
     defer {
+        TerminationCoordinator.shared.clear()
         reporter.active = false
         observation.invalidate()
         withExtendedLifetime((machine, installer, local, stage)) {}
@@ -429,6 +481,15 @@ private struct CleanVMInstaller {
     static func main() async {
         // Restrict all newly created files, including files created by Virtualization.framework.
         umask(0o077)
+        signal(SIGTERM, SIG_IGN)
+        let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        sigtermSource.setEventHandler {
+            Task { @MainActor in
+                TerminationCoordinator.shared.handleSIGTERM()
+            }
+        }
+        sigtermSource.resume()
+        defer { sigtermSource.cancel() }
         do {
             let options = try Options.parse(Array(CommandLine.arguments.dropFirst()))
             if options.mode == .help {

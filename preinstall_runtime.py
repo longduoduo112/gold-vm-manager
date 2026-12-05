@@ -9,13 +9,17 @@ only; the person installs the apps and the Clash profile there with Finder and
 the GUI. v2 environments (apps and a first-login seed written into the disk,
 plus a guest status mailbox) stay valid; receipts there bind bytes only.
 """
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
+import threading
 import unicodedata
 import uuid
 
@@ -56,6 +60,7 @@ _LAYOUTS = {
 # shared read-only while first setup is pending and never again afterwards.
 INSTALLERS_NAME = 'installers'
 INSTALLERS_SHARE = 'gold-installers'
+INSTALLERS_PROFILE = 'Clash 节点配置.yaml'
 RESERVED_SHARES = ('setup', 'gold-status', INSTALLERS_SHARE)
 _MAX_RECORD = 4 * 1024 * 1024
 # Host-only record outside the reviewed manifest. Absent: first setup is still
@@ -269,13 +274,32 @@ def _verified_backend(path):
     return raw, info
 
 
+_TART_BINDING_CACHE = {}
+_TART_BINDING_LOCK = threading.Lock()
+_TART_BINDING_CACHE_MAX = 64
+
+
 def _tart_binding(path):
     path = _path(path)
-    raw, info = _read(path, private=False, cap=128 * 1024 * 1024)
+    info = path.lstat()
+    _regular(info, private=False)
+    _need(info.st_size <= 128 * 1024 * 1024, 'file-too-large')
     _need(bool(info.st_mode & stat.S_IXUSR), 'tart-not-executable')
+    cache_key = (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    with _TART_BINDING_LOCK:
+        cached_sha = _TART_BINDING_CACHE.get(cache_key)
+    if cached_sha is None:
+        raw, info = _read(path, private=False, cap=128 * 1024 * 1024)
+        _need(bool(info.st_mode & stat.S_IXUSR), 'tart-not-executable')
+        cached_sha = _sha(raw)
+        cache_key = (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        with _TART_BINDING_LOCK:
+            if len(_TART_BINDING_CACHE) >= _TART_BINDING_CACHE_MAX:
+                _TART_BINDING_CACHE.clear()
+            _TART_BINDING_CACHE[cache_key] = cached_sha
     # Native signatures were checked by the parent. We bind that exact supplied
     # inode and content, not a default app path, command lookup or native approval.
-    return {'path': str(path), 'sha256': _sha(raw), 'identity': _identity(info),
+    return {'path': str(path), 'sha256': cached_sha, 'identity': _identity(info),
             'size_bytes': info.st_size}
 
 
@@ -315,6 +339,37 @@ def _installers_info(path):
     return info
 
 
+def _rename_dir_exclusive(source, destination):
+    """Atomically rename partial directory into new destination without overwriting."""
+    source = _directory(source)
+    destination = _path(destination, missing=True)
+    _need(source.parent == destination.parent and not os.path.lexists(str(destination)), 'destination-must-be-new')
+    os.rename(str(source), str(destination))
+    _sync(destination.parent)
+
+
+def _cleanup_partial_dir(partial, expected_identity, installers_orig=None, installers_moved=False):
+    if partial is None:
+        return
+    try:
+        info = partial.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != os.getuid() or _identity(info) != expected_identity):
+            return
+        if installers_moved and installers_orig is not None:
+            moved_installers = partial / INSTALLERS_NAME
+            if os.path.lexists(str(moved_installers)) and not os.path.lexists(str(installers_orig)):
+                try:
+                    os.rename(str(moved_installers), str(installers_orig))
+                    _sync(installers_orig.parent)
+                except OSError:
+                    pass
+        shutil.rmtree(str(partial))
+        _sync(partial.parent)
+    except OSError:
+        pass
+
+
 def prepare_environment(vm_name, vm_config, destination_private_base, *, published_vm_config,
                         private_config, endpoints, gvproxy_path, tart_path, installers, share_clipboard=False):
     """Prepare a v3 environment before publication; never launch or grant host authorization.
@@ -330,6 +385,10 @@ def prepare_environment(vm_name, vm_config, destination_private_base, *, publish
     share_clipboard=True (only with the clipboard agent in installers) writes the
     host-only clipboard record, so normal starts share the clipboard.
     """
+    partial = None
+    partial_identity = None
+    installers_orig = None
+    installers_moved = False
     try:
         _need(type(share_clipboard) is bool, 'invalid-clipboard-choice')
         vm_name = _name(vm_name)
@@ -342,6 +401,7 @@ def prepare_environment(vm_name, vm_config, destination_private_base, *, publish
         endpoints = _endpoints(endpoints)
         config_sha = _private_config(private_config, endpoints)
         installers = _path(installers)
+        installers_orig = installers
         installers_info = _installers_info(installers)
         _directory(installers.parent)
         backend, backend_info = _verified_backend(gvproxy_path)
@@ -353,28 +413,31 @@ def prepare_environment(vm_name, vm_config, destination_private_base, *, publish
         _need(_sha(sources['packet_policy.py']) == PACKET_SHA256, 'reviewed-policy-digest-mismatch')
         base = _path(destination_private_base, missing=True)
         _directory(base.parent)
-        _need(not base.exists(), 'destination-must-be-new')
-        base.mkdir(mode=0o700)
+        _need(not os.path.lexists(str(base)), 'destination-must-be-new')
+        partial = base.parent / (base.name + '.partial-' + uuid.uuid4().hex)
+        partial.mkdir(mode=0o700)
+        partial_identity = _identity(partial.lstat())
         _sync(base.parent)
         for name, raw in sources.items():
-            _write(base / name, raw, 0o700 if name == 'launcher.py' else 0o600)
+            _write(partial / name, raw, 0o700 if name == 'launcher.py' else 0o600)
         # Preserve only an already-present owner execute bit. Preparing material
         # never newly marks an unsigned download executable or authorizes it.
         backend_mode = 0o700 if backend_info.st_mode & stat.S_IXUSR else 0o600
-        _write(base / 'gvproxy-darwin', backend, backend_mode)
-        copied_backend, _ = _verified_backend(base / 'gvproxy-darwin')
+        _write(partial / 'gvproxy-darwin', backend, backend_mode)
+        copied_backend, _ = _verified_backend(partial / 'gvproxy-darwin')
         _need(_sha(copied_backend) == _sha(backend), 'copied-backend-mismatch')
-        _preserve_quarantine(_path(gvproxy_path), base / 'gvproxy-darwin', source_q)
-        _write(base / 'policy.json', _json({'guest_mac': mac, 'endpoints': endpoints}))
+        _preserve_quarantine(_path(gvproxy_path), partial / 'gvproxy-darwin', source_q)
+        _write(partial / 'policy.json', _json({'guest_mac': mac, 'endpoints': endpoints}))
         if share_clipboard:
-            _write(base / CLIPBOARD_NAME, _json(_SHARED_CLIPBOARD))
-        _need(clipboard_shared(base) is share_clipboard, 'clipboard-record-write-failed')
-        os.rename(str(installers), str(base / INSTALLERS_NAME))
+            _write(partial / CLIPBOARD_NAME, _json(_SHARED_CLIPBOARD))
+        _need(clipboard_shared(partial) is share_clipboard, 'clipboard-record-write-failed')
+        os.rename(str(installers), str(partial / INSTALLERS_NAME))
+        installers_moved = True
         _sync(installers.parent)
-        _sync(base)
-        moved = _installers_info(base / INSTALLERS_NAME)
+        _sync(partial)
+        moved = _installers_info(partial / INSTALLERS_NAME)
         _need(_identity(moved) == _identity(installers_info), 'installers-directory-changed')
-        manifest = {name: _sha(_read(base / name, cap=64 * 1024 * 1024)[0]) for name in _LAYOUTS[3][0]}
+        manifest = {name: _sha(_read(partial / name, cap=64 * 1024 * 1024)[0]) for name in _LAYOUTS[3][0]}
         meta = {
             'version': 3, 'vm_name': vm_name, 'vm_config': str(published),
             'vm_config_sha256': _sha(vm_raw), 'vm_config_identity': _identity(vm_info),
@@ -386,9 +449,13 @@ def prepare_environment(vm_name, vm_config, destination_private_base, *, publish
             'private_config_sha256': config_sha,
             'installers_identity': _identity(moved), 'setup_active': False,
         }
-        _write(base / 'environment.json', _json(meta))
-        _validate_environment(base, meta, staged_vm_config=vm_config)
+        _write(partial / 'environment.json', _json(meta))
+        _validate_environment(partial, meta, staged_vm_config=vm_config)
         _need(published == vm_config or not published.exists(), 'published-config-appeared')
+        _rename_dir_exclusive(partial, base)
+        partial = None
+        partial_identity = None
+        _validate_environment(base, meta, staged_vm_config=vm_config)
         return {'version': 3, 'base': str(base), 'launcher': str(base / 'launcher.py'),
                 'metadata_path': str(base / 'environment.json'),
                 'status': 'awaiting_first_setup', 'endpoint_count': len(endpoints),
@@ -397,8 +464,10 @@ def prepare_environment(vm_name, vm_config, destination_private_base, *, publish
                 'backend_requires_executable_permission': not bool(backend_info.st_mode & stat.S_IXUSR),
                 'desktop_verified': False, 'network_independently_verified': False}
     except RuntimePreparationError:
+        _cleanup_partial_dir(partial, partial_identity, installers_orig, installers_moved)
         raise
     except Exception:
+        _cleanup_partial_dir(partial, partial_identity, installers_orig, installers_moved)
         raise RuntimePreparationError('runtime-preparation-failed') from None
 
 
@@ -528,12 +597,35 @@ def require_first_setup(base):
     _need(first_setup_pending(base), 'first-setup-finished')
 
 
+def _remove_installers_profile(base):
+    """Clean up the plaintext Clash profile from v3 installers once first setup finishes."""
+    installers = base / INSTALLERS_NAME
+    if not os.path.lexists(str(installers)):
+        return
+    inst_info = installers.lstat()
+    if stat.S_ISLNK(inst_info.st_mode) or not stat.S_ISDIR(inst_info.st_mode) or inst_info.st_uid != os.getuid():
+        return
+    profile = installers / INSTALLERS_PROFILE
+    try:
+        info = profile.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1:
+        os.unlink(str(profile))
+        fd = os.open(str(installers), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def finish_first_setup(base):
     """Record, once, that every later start is protected. Returns False if already recorded."""
     staged = None
     try:
         base = _directory(base)
         if not first_setup_pending(base):
+            _remove_installers_profile(base)
             return False
         staged = base / ('.' + NETWORK_MODE_NAME + '-' + uuid.uuid4().hex)
         _write(staged, _json(_FINISHED_MODE))
@@ -541,6 +633,7 @@ def finish_first_setup(base):
         staged = None
         _sync(base)
         _need(not first_setup_pending(base), 'network-mode-write-failed')
+        _remove_installers_profile(base)
         return True
     except RuntimePreparationError:
         raise
@@ -560,34 +653,94 @@ def _current_sources():
     return files
 
 
-def _publish_files(base, meta, files, staged, *, backend_source=None, source_q=None, **updates):
-    """Write each file as a new private temporary, atomically replace, then rewrite the record."""
+@contextmanager
+def _run_lock(base):
+    """Exclusively acquire base/run.lock so refresh cannot race a running launcher."""
+    base = _directory(base)
+    lock_path = base / 'run.lock'
+    _need(not os.path.islink(str(lock_path)), 'symlink-path-refused')
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        opened = os.fstat(fd)
+        _regular(opened, private=True)
+        entry = lock_path.lstat()
+        _need(_identity(opened) == _identity(entry), 'run-lock-changed')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimePreparationError('environment-in-use') from None
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _publish_files(base, meta, files, staged, *, backend_source=None, source_q=None, _locked=False, **updates):
+    """Stage & validate all updated files in a private temp dir, journal the switch, then replace."""
+    if not _locked:
+        with _run_lock(base):
+            return _publish_files(base, meta, files, staged, backend_source=backend_source,
+                                  source_q=source_q, _locked=True, **updates)
+    stage_dir = base / ('.refresh-' + uuid.uuid4().hex)
+    stage_dir.mkdir(mode=0o700)
+    staged.append(stage_dir)
+    _sync(base)
     manifest = dict(meta['source_sha256'])
     pending = []
     for name, raw in files.items():
-        temporary = base / ('.' + name + '-' + uuid.uuid4().hex)
-        staged.append(temporary)
+        temporary = stage_dir / name
         _write(temporary, raw, 0o700 if name == 'launcher.py' else 0o600)
         if name == 'gvproxy-darwin':
+            copied_backend, _ = _verified_backend(temporary)
+            _need(_sha(copied_backend) == _sha(raw), 'copied-backend-mismatch')
             _preserve_quarantine(backend_source, temporary, source_q)
+        else:
+            verified_raw, _ = _read(temporary, cap=64 * 1024 * 1024)
+            _need(_sha(verified_raw) == _sha(raw), 'copied-digest-mismatch')
         manifest[name] = _sha(raw)
         pending.append((temporary, name))
+    new_meta = dict(meta, source_sha256=manifest, **updates)
+    record_bytes = _json(new_meta)
+    record = stage_dir / 'environment.json'
+    _write(record, record_bytes)
+    _need(_parse(_read(record)[0]) == new_meta, 'environment-metadata-changed')
+    _sync(stage_dir)
+    # Record transaction state before modifying any live file in base.
+    tx_path = base / '.refresh-tx.json'
+    tx_tmp = base / ('.refresh-tx-' + uuid.uuid4().hex)
+    staged.append(tx_tmp)
+    _write(tx_tmp, _json({
+        'version': 1, 'state': 'switching', 'stage_dir': stage_dir.name,
+        'files': sorted(files), 'old_environment_sha256': _sha(_json(meta)),
+        'new_environment_sha256': _sha(record_bytes),
+    }))
+    os.replace(str(tx_tmp), str(tx_path))
+    staged.remove(tx_tmp)
+    _sync(base)
     for temporary, name in pending:
         os.replace(str(temporary), str(base / name))
-        staged.remove(temporary)
     _sync(base)
-    record = base / ('.environment-' + uuid.uuid4().hex)
-    staged.append(record)
-    _write(record, _json(dict(meta, source_sha256=manifest, **updates)))
     os.replace(str(record), str(base / 'environment.json'))
-    staged.remove(record)
+    _sync(base)
+    try:
+        os.unlink(str(tx_path))
+    except FileNotFoundError:
+        pass
+    try:
+        os.rmdir(str(stage_dir))
+        staged.remove(stage_dir)
+    except OSError:
+        pass
     _sync(base)
 
 
 def _discard(staged):
-    for path in staged:
+    for path in reversed(list(staged)):
         try:
-            os.unlink(str(path))  # Only this call's own unpublished temporary files.
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid():
+                shutil.rmtree(str(path))
+            elif stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid():
+                os.unlink(str(path))  # Only this call's own unpublished temporary files.
         except OSError:
             pass
 
@@ -611,14 +764,15 @@ def refresh_sources(base):
     staged = []
     try:
         base = _directory(base)
-        meta = validate_environment(base)
-        files = {name: raw for name, raw in _current_sources().items()
-                 if _sha(raw) != meta['source_sha256'][name]}
-        if not files:
-            return False
-        _publish_files(base, meta, files, staged)
-        _validate_environment(base)
-        return True
+        with _run_lock(base):
+            meta = validate_environment(base)
+            files = {name: raw for name, raw in _current_sources().items()
+                     if _sha(raw) != meta['source_sha256'][name]}
+            if not files:
+                return False
+            _publish_files(base, meta, files, staged, _locked=True)
+            _validate_environment(base)
+            return True
     except RuntimePreparationError:
         raise
     except Exception:
@@ -655,18 +809,20 @@ def refresh_environment(base, gvproxy_path):
     staged = []
     try:
         base = _directory(base)
-        if not environment_needs_refresh(base):
-            return False
-        meta = validate_environment_for_refresh(base)
-        backend, _ = _verified_backend(gvproxy_path)
-        source_q = _quarantine(_path(gvproxy_path))
-        _need(bool(source_q), 'backend-source-quarantine-required')
-        files = _current_sources()
-        files['gvproxy-darwin'] = backend
-        _publish_files(base, meta, files, staged, backend_source=_path(gvproxy_path), source_q=source_q,
-                       backend_assessment=BACKEND_ASSESSMENT, backend_quarantine_sha256=_qhash(source_q))
-        _validate_environment(base)
-        return True
+        with _run_lock(base):
+            if not environment_needs_refresh(base):
+                return False
+            meta = validate_environment_for_refresh(base)
+            backend, _ = _verified_backend(gvproxy_path)
+            source_q = _quarantine(_path(gvproxy_path))
+            _need(bool(source_q), 'backend-source-quarantine-required')
+            files = _current_sources()
+            files['gvproxy-darwin'] = backend
+            _publish_files(base, meta, files, staged, backend_source=_path(gvproxy_path), source_q=source_q,
+                           _locked=True, backend_assessment=BACKEND_ASSESSMENT,
+                           backend_quarantine_sha256=_qhash(source_q))
+            _validate_environment(base)
+            return True
     except RuntimePreparationError:
         raise
     except Exception:

@@ -273,4 +273,34 @@ class LifecycleTests(unittest.TestCase):
         with patch.object(l,'job_alive',return_value=False):self.assertEqual(l.status()['phase'],'interrupted')
         self.assertEqual(list(self.vms.iterdir()),[])
 
+    def test_status_lock_held_by_caller_clears_stale_offline_preinstall_active(self):
+        import fcntl
+        lock_path = self.state / 'build.lock'
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            r.write_private(self.state / 'build-current.json', {
+                'id': 'c' * 32, 'mode': l.OFFLINE_MODE, 'phase': 'awaiting_offline_preinstall',
+                'name': 'stale-vm', 'offline_preinstall': {'active': True},
+            })
+            # Without lock_held_by_caller, self-flock probe sees the lock as held.
+            with_probe = l.status(state_dir=self.state)
+            self.assertTrue(with_probe['offline_preinstall']['active'])
+            # With lock_held_by_caller=True, stale active flag is properly cleared.
+            cleared = l.status(state_dir=self.state, lock_held_by_caller=True)
+            self.assertFalse(cleared['offline_preinstall']['active'])
+            self.assertEqual(cleared['phase'], 'interrupted')
+            self.assertTrue(cleared['recovery_required'])
+        finally:
+            os.close(fd)
+
+    def test_debian_registry_cross_engine_name_collision_rejected(self):
+        r.write_private(self.state / 'debian-registry.json', {
+            'version': 1, 'vms': {'MyDebian': {'vm_id': 'd' * 32, 'mac': '52:54:00:aa:bb:cc',
+                                               'vnc_port': 5910, 'engine': 'debian-vz'}}})
+        with self.assertRaises(ValueError):
+            l.validated_request(self.payload(name='mydebian'), set(), host_cpu=8, host_memory=32)
+        with self.assertRaises(ValueError):
+            l.validate_destination({'name': 'MYDEBIAN', 'source_vm': None}, {})
+
 if __name__=='__main__':unittest.main()

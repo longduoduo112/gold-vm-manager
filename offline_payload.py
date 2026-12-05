@@ -243,7 +243,7 @@ def extract_zip(manifest, receipt, destination, evidence_dir, *, run=subprocess.
             target = destination / entry.filename.rstrip('/')
             mode = entry.external_attr >> 16
             if entry.is_dir():
-                directory(target); directories[target] = (mode & 0o777) or 0o755
+                directory(target); directories[target] = (mode & 0o755) or 0o755
             elif stat.S_IFMT(mode) == stat.S_IFLNK:
                 directory(target.parent); links.append((entry,target))
             else:
@@ -259,7 +259,7 @@ def extract_zip(manifest, receipt, destination, evidence_dir, *, run=subprocess.
                         output.write(block)
                     _require(written == entry.file_size, 'ZIP member truncated during extraction')
                     output.flush(); os.fsync(output.fileno())
-                    os.fchmod(output.fileno(), (mode & 0o777) or 0o644)
+                    os.fchmod(output.fileno(), (mode & 0o755) or 0o644)
         for entry,target in links:
             _require(not target.exists() and not target.is_symlink(), 'ZIP link would replace a filesystem entry')
             os.symlink(archive.read(entry).decode('utf-8'),str(target))
@@ -323,10 +323,11 @@ def mounted_dmg(manifest, receipt, mountpoint, recorder):
         if generation is None:generation=observed
         else:_require(generation==observed, 'Artifact attachment replaced; no detach of new generation')
         return mapping,roots[0]
+    primary_exc = None
     try:
         # No -acceptlicense, input is /dev/null: SLA prompts must fail, not be consented.
         raw=recorder.command(['/usr/bin/hdiutil','attach','-readonly','-nobrowse','-noautoopen','-noautofsck',
-                              '-mountpoint',str(mountpoint),'-plist',str(image)],'attach-dmg')
+                              '-mountpoint',str(mountpoint),'-plist',str(image)],'attach-dmg',timeout=600)
         attached=parse_plist(raw)
         entities=attached.get('system-entities')
         _require(type(entities) is list and entities and all(type(e) is dict
@@ -345,11 +346,64 @@ def mounted_dmg(manifest, receipt, mountpoint, recorder):
                  and info.get('WritableVolume') is False and info.get('DeviceNode')==device
                  and os.path.ismount(mountpoint), 'Readonly artifact filesystem not confirmed')
         yield mountpoint
+    except BaseException as exc:
+        primary_exc = exc
+        raise
     finally:
-        mapping,whole=owned(allow_absent=True)
-        if mapping is not None:recorder.command(['/usr/bin/hdiutil','detach',whole],'detach-dmg')
-        _require(not any(i.get('image-path')==str(image) for i in images()), 'Artifact remained attached')
-        _require(_hash(image)==receipt.sha256, 'Artifact changed during readonly access')
+        cleanup_exc = None
+        try:
+            if attach_devices is not None:
+                mapping, whole = owned(allow_absent=True)
+                if mapping is not None:
+                    for attempt, delay in enumerate((0.0, 0.5, 1.5, 3.0)):
+                        if delay:
+                            time.sleep(delay)
+                        args = ['/usr/bin/hdiutil', 'detach']
+                        if attempt >= 2:
+                            args.append('-force')
+                        args.append(whole)
+                        try:
+                            recorder.command(args, 'detach-dmg')
+                            break
+                        except Exception:
+                            if not any(i.get('image-path') == str(image) for i in images()):
+                                break
+                            if attempt == 3:
+                                raise
+            else:
+                # Even if attach failed/timed out before attach_devices was proven,
+                # detach strictly our freshly created exclusive mountpoint with backoff.
+                mount_present = os.path.ismount(mountpoint)
+                if not mount_present:
+                    try:
+                        mount_present = any(
+                            e.get('mount-point') == str(mountpoint)
+                            for i in images() for e in i.get('system-entities', [])
+                        )
+                    except Exception:
+                        mount_present = False
+                if mount_present:
+                    for attempt, delay in enumerate((0.0, 0.5, 1.5, 3.0)):
+                        if delay:
+                            time.sleep(delay)
+                        args = ['/usr/bin/hdiutil', 'detach']
+                        if attempt >= 2:
+                            args.append('-force')
+                        args.append(str(mountpoint))
+                        try:
+                            recorder.command(args, 'detach-dmg-fallback')
+                            break
+                        except Exception:
+                            if not os.path.ismount(mountpoint):
+                                break
+                            if attempt == 3:
+                                raise
+            _require(not any(i.get('image-path')==str(image) for i in images()), 'Artifact remained attached')
+            _require(_hash(image)==receipt.sha256, 'Artifact changed during readonly access')
+        except BaseException as exc:
+            cleanup_exc = exc
+        if cleanup_exc is not None and primary_exc is None:
+            raise cleanup_exc
 
 
 def extract_dmg(manifest, receipt, destination, evidence_dir, *, run=subprocess.run):

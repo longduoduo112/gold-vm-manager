@@ -3,14 +3,19 @@
 
   const TOKEN_KEY = 'gold-vm-manager-token';
   const POLL_MS = 3000;
+  const DEFAULT_TIMEOUT_MS = 30000;
+  const STOPPING_HINT_MS = 15000;
   let lastData = null;
   let pollError = '';
   let busy = false;
+  let refreshInFlight = null;
+  let refreshSeq = 0;
   let navSig = '';
   let selectedDebian = null;
   let barSig = '';
   let listSig = '';
   const cardSigs = new Map();
+  const stoppingSince = new Map();
   let returnFocusKey = '';
 
   // Builder phase codes from debian_builder.py / debian_engine.py, in plain words.
@@ -22,6 +27,8 @@
     extracting_disk: '正在解压系统盘',
     installing_desktop_claude: '正在安装桌面、浏览器和 Claude',
     importing_golden: '正在保存系统模板',
+    cancelling: '正在取消',
+    cancelled: '已取消',
     completed: '已完成',
     failed: '没有完成',
     interrupted: '被中断了',
@@ -33,6 +40,7 @@
     gvproxy_missing: '运行环境缺少网络组件。点「高级 → 检查运行环境」修复后再试。',
     mihomo_missing: '运行环境缺少代理组件。点「高级 → 检查运行环境」修复后再试。',
     unknown_state: '这台电脑状态异常，已暂时锁定。请复制错误信息发给开发者。',
+    orphaned_state: '这台电脑存在残留进程，请先点击「强制停止残留进程」清理。',
   };
 
   // Same translations as preinstall.js (not exported there).
@@ -58,35 +66,66 @@
 
   function currentToken() {
     try {
+      if (typeof window.__goldGetToken === 'function') {
+        const mem = window.__goldGetToken();
+        if (mem) return mem;
+      }
+    } catch (_) { /* ignore */ }
+    try {
       return sessionStorage.getItem(TOKEN_KEY) || '';
     } catch (_) {
       return '';
     }
   }
 
-  async function req(path, method = 'GET', body = undefined) {
+  async function req(path, method = 'GET', body = undefined, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     const token = currentToken();
     if (!token) throw new Error('还没连上本机服务');
-    const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
-    const init = { method, headers, cache: 'no-store', credentials: 'same-origin', redirect: 'error' };
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(body);
-    }
-    const resp = await fetch(path, init);
-    let data = {};
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      data = await resp.json();
-    } catch (_) {
-      data = {};
-    }
-    if (!resp.ok || data.ok !== true) {
-      const fallback = typeof data.error === 'string' ? data.error : `请求失败（HTTP ${resp.status}）`;
-      const err = new Error(ERROR_HINTS[data.code] || fallback);
-      err.code = data.code;
+      const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
+      const init = { method, headers, signal: controller.signal, cache: 'no-store', credentials: 'same-origin', redirect: 'error' };
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body);
+      }
+      const resp = await fetch(path, init);
+      let data = {};
+      try {
+        data = await resp.json();
+      } catch (_) {
+        data = {};
+      }
+      if (!resp.ok || data.ok !== true) {
+        if (resp.status === 401 || resp.status === 403) {
+          window.dispatchEvent(new CustomEvent('gold-auth-error', { detail: { status: resp.status } }));
+          const authErr = new Error('访问被拒绝，请重新连接本机服务或重新配置访问令牌。');
+          authErr.code = data.code || 'unauthorized';
+          authErr.status = resp.status;
+          throw authErr;
+        }
+        const fallback = typeof data.error === 'string' ? data.error : `请求失败（HTTP ${resp.status}）`;
+        const hint = typeof data.code === 'string' && Object.hasOwn(ERROR_HINTS, data.code) ? ERROR_HINTS[data.code] : '';
+        const err = new Error(hint || fallback);
+        err.code = data.code;
+        err.status = resp.status;
+        throw err;
+      }
+      return data;
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        const timeoutErr = new Error('请求等待超时。操作可能已被服务接收，请先刷新状态核对，不要盲目重复操作。');
+        timeoutErr.code = 'timeout';
+        throw timeoutErr;
+      }
+      if (err instanceof TypeError) {
+        throw new Error('无法连接本机服务，请确认管理器仍在运行。');
+      }
       throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    return data;
   }
 
   function showNotice(msg, isError = false) {
@@ -319,7 +358,7 @@
         mode: 'ensure-tools',
         download_mihomo: true,
         download_gvproxy: true,
-      });
+      }, { timeoutMs: 180000 });
       showNotice('运行环境检查完成');
     });
   }
@@ -339,9 +378,23 @@
       onSubmit: async (v) => {
         const body = { disk_gib: v.disk_gib || 16 };
         if (v.proxy_port !== null && !Number.isNaN(v.proxy_port)) body.proxy_port = v.proxy_port;
-        await req('/api/debian/golden/build', 'POST', body);
+        await req('/api/debian/golden/build', 'POST', body, { timeoutMs: 60000 });
         showNotice('已开始准备运行环境，进度会显示在页面上');
-        await refresh();
+        await refresh(true);
+      },
+    });
+  }
+
+  function handleCancelGoldenBuild() {
+    openModal({
+      title: '取消准备运行环境？',
+      description: '将中止当前的系统模板构建任务。已有的电脑和之前准备好的模板不受影响。',
+      submitLabel: '取消构建',
+      danger: true,
+      onSubmit: async () => {
+        await req('/api/debian/golden/cancel', 'POST', {}, { timeoutMs: 30000 });
+        showNotice('已请求取消构建');
+        await refresh(true);
       },
     });
   }
@@ -357,9 +410,9 @@
       submitLabel: '导入',
       onSubmit: async (v) => {
         if (!v.disk_path || !v.efi_path) throw new Error('两个文件的路径都要填');
-        await req('/api/debian/golden/prepare', 'POST', { mode: 'import', disk_path: v.disk_path, efi_path: v.efi_path });
+        await req('/api/debian/golden/prepare', 'POST', { mode: 'import', disk_path: v.disk_path, efi_path: v.efi_path }, { timeoutMs: 180000 });
         showNotice('系统模板已导入');
-        await refresh();
+        await refresh(true);
       },
     });
   }
@@ -488,7 +541,7 @@
         await req('/api/debian/vms/create', 'POST', { name: v.name, cpus: v.cpus, memory_gib: v.memory_gib });
         showNotice(`已新建「${v.name}」。点「启动」开机。`);
         close();
-        await refresh();
+        await refresh(true);
         revealCard(v.name);
       } catch (err) {
         errorEl.textContent = err.message || '新建失败';
@@ -523,7 +576,7 @@
       showNotice(err.message || '操作失败', true);
     } finally {
       busy = false;
-      await refresh();
+      await refresh(true);
       render(true);
       restoreFocus(focusKey, vm ? vk(vm.name, 'menu:toggle') : '');
     }
@@ -612,16 +665,51 @@
     }, vm);
   }
 
+  function isStartingReservation(vm) {
+    return vm.state === 'starting' && (vm.can_force_stop === false || (Object.hasOwn(vm, 'launcher_pid') && !vm.launcher_pid));
+  }
+
+  function isStoppingProlonged(vm) {
+    if (vm.state !== 'stopping') return false;
+    const since = stoppingSince.get(vm.name);
+    return typeof since === 'number' && (Date.now() - since) >= STOPPING_HINT_MS;
+  }
+
   function handleForceStop(vm) {
+    if (isStartingReservation(vm)) {
+      showNotice('这台电脑刚发起启动，主控进程尚未就绪，请等待几秒后再尝试强制停止。', true);
+      return;
+    }
     openModal({
       title: `强制停止「${vm.name}」？`,
       description: '相当于直接拔电源，电脑里没保存的内容会丢。先试「关机」，很久没反应再用这个。',
       submitLabel: '强制停止',
       danger: true,
       onSubmit: async () => {
-        await act(vm, 'force-stop', { confirm_name: vm.name });
+        try {
+          await act(vm, 'force-stop', { confirm_name: vm.name });
+        } catch (err) {
+          if (err && err.code === 'wrong_state' && vm.state === 'starting') {
+            throw new Error('这台电脑刚发起启动，主控进程尚未就绪，请等待几秒后刷新重试。');
+          }
+          throw err;
+        }
         showNotice(`正在强制停止「${vm.name}」`);
-        await refresh();
+        await refresh(true);
+      },
+    });
+  }
+
+  function handleRecover(vm) {
+    openModal({
+      title: `强制停止「${vm.name}」的残留进程？`,
+      description: '将强制终止这台电脑残留的虚拟机与网络进程并释放运行锁，电脑里未保存的内容可能会丢失。清理完成后即可恢复正常操作。',
+      submitLabel: '强制停止残留进程',
+      danger: true,
+      onSubmit: async () => {
+        await act(vm, 'recover', { confirm_name: vm.name });
+        showNotice(`已强制停止「${vm.name}」的残留进程`);
+        await refresh(true);
       },
     });
   }
@@ -639,7 +727,7 @@
         });
         hideRevealedPassword(vm.name);
         showNotice(`已删除「${vm.name}」`);
-        await refresh();
+        await refresh(true);
       },
     });
   }
@@ -693,8 +781,10 @@
     form.append(path.wrap, resolveLabel, warnBox, errorEl, footer);
 
     let pendingTicket = null;
+    let pendingNormalization = false;
     function resetTicket() {
       pendingTicket = null;
+      pendingNormalization = false;
       warnBox.hidden = true;
       normInput.checked = false;
       submitBtn.textContent = '检查并保存';
@@ -720,9 +810,13 @@
           });
           const warnings = validated.summary?.warnings || [];
           pendingTicket = validated.configuration_id;
-          if (validated.summary?.normalization_required && warnings.length) {
+          pendingNormalization = Boolean(validated.summary?.normalization_required);
+          if (pendingNormalization && warnings.length) {
             warnList.replaceChildren();
-            for (const w of warnings.slice(0, 32)) warnList.append(el('li', '', WARNINGS[w] || '另有固定策略变更，请重新核对配置文件。'));
+            for (const w of warnings.slice(0, 32)) {
+              const translated = typeof w === 'string' && Object.hasOwn(WARNINGS, w) ? WARNINGS[w] : '另有固定策略变更，请重新核对配置文件。';
+              warnList.append(el('li', '', translated));
+            }
             warnBox.hidden = false;
             submitBtn.textContent = '确认并保存';
             submitBtn.disabled = false;
@@ -734,10 +828,19 @@
           submitBtn.disabled = false;
           return;
         }
-        await req(`/api/debian/vms/${encodeURIComponent(vm.name)}/vpn`, 'POST', { vpn_configuration_id: pendingTicket });
+        const ticket = pendingTicket;
+        const bindBody = pendingNormalization
+          ? { vpn_configuration_id: ticket, acknowledge_normalization: true }
+          : { vpn_configuration_id: ticket };
+        try {
+          await req(`/api/debian/vms/${encodeURIComponent(vm.name)}/vpn`, 'POST', bindBody);
+        } catch (bindErr) {
+          resetTicket();
+          throw bindErr;
+        }
         showNotice(`已为「${vm.name}」设置代理节点，下次启动生效`);
         close();
-        await refresh();
+        await refresh(true);
       } catch (err) {
         errorEl.textContent = err.message || '设置代理节点失败';
         errorEl.hidden = false;
@@ -855,9 +958,14 @@
         addError.hidden = false;
         return;
       }
-      if (!n) n = (p.replace(/\/+$/, '').split('/').pop() || '').replace(/[^\w一-鿿-]+/g, '-').replace(/^-+|-+$/g, '');
       if (!n) {
-        addError.textContent = '请填写名称';
+        n = (p.replace(/\/+$/, '').split('/').pop() || '')
+          .replace(/[^A-Za-z0-9_-]+/g, '-')
+          .replace(/^[^A-Za-z0-9]+|-+$/g, '')
+          .slice(0, 40);
+      }
+      if (!n) {
+        addError.textContent = '文件夹名不含可用的英文字母或数字，请手动填写英文名称（仅支持 A-Z、a-z、0-9、-、_）';
         addError.hidden = false;
         return;
       }
@@ -898,7 +1006,7 @@
         });
         showNotice('共享文件夹已保存，下次启动生效');
         close();
-        await refresh();
+        await refresh(true);
       } catch (err) {
         errorEl.textContent = err.message || '保存失败';
         errorEl.hidden = false;
@@ -914,6 +1022,7 @@
     if (vm.state === 'running') return el('span', 'chip running', vm.vnc_ready ? '运行中' : '运行中 · 桌面还在启动');
     if (vm.state === 'starting') return el('span', 'chip suspended', '正在启动');
     if (vm.state === 'stopping') return el('span', 'chip suspended', '正在关机');
+    if (vm.state === 'orphaned') return el('span', 'chip missing', '有残留进程');
     if (vm.state === 'unknown') return el('span', 'chip missing', '出错了');
     return el('span', 'chip', '已关机');
   }
@@ -941,7 +1050,7 @@
   }
 
   function passwordLine(vm) {
-    if (vm.state === 'unknown') return null;
+    if (vm.state === 'unknown' || vm.state === 'orphaned') return null;
     const shown = revealedPasswords.get(vm.name) || '';
     const line = el('p', 'debian-card-line debian-password-line');
     line.append(el('span', 'debian-line-label', '密码'));
@@ -994,7 +1103,7 @@
     for (const it of items) {
       if (it.danger && lastDanger === false) panel.append(el('hr', 'debian-menu-sep'));
       const b = btn(it.label, `debian-menu-item${it.danger ? ' danger' : ''}`, () => runFromMenu(menu, toggleKey, it.onClick),
-        { disabled: it.disabled || busy, key: vk(vm.name, `menu:item:${it.label}`) });
+        { disabled: it.disabled || busy, key: vk(vm.name, `menu:item:${it.label}`), title: it.title || '' });
       b.setAttribute('role', 'menuitem');
       panel.append(b);
       lastDanger = Boolean(it.danger);
@@ -1008,7 +1117,14 @@
     const k = (a) => vk(vm.name, a);
     const dis = busy || Boolean(pollError);
     const shareItem = { label: '共享文件夹', onClick: () => openSharesModal(latestVM(vm)) };
-    const forceItem = { label: '强制停止', danger: true, onClick: () => handleForceStop(latestVM(vm)) };
+    const inReservation = isStartingReservation(vm);
+    const forceItem = {
+      label: '强制停止',
+      danger: true,
+      disabled: inReservation,
+      title: inReservation ? '虚拟机刚发起启动，请等待几秒后再尝试强制停止' : '',
+      onClick: () => handleForceStop(latestVM(vm)),
+    };
 
     if (vm.state === 'stopped') {
       row.append(btn('启动', 'button button-primary', () => handleStart(latestVM(vm)), { disabled: dis, key: k('primary') }));
@@ -1026,7 +1142,16 @@
       ]));
     } else if (vm.state === 'starting' || vm.state === 'stopping') {
       row.append(btn(vm.state === 'starting' ? '正在启动…' : '正在关机…', 'button button-primary', () => {}, { disabled: true, key: k('primary') }));
+      if (vm.state === 'stopping' && isStoppingProlonged(vm)) {
+        row.append(btn('重试关机', 'button button-secondary', () => handleShutdown(latestVM(vm)), { disabled: dis, key: k('shutdown') }));
+      }
       row.append(menuFor(vm, vm.state === 'starting' ? [shareItem, forceItem] : [forceItem]));
+    } else if (vm.state === 'orphaned') {
+      row.append(btn('强制停止残留进程', 'button button-danger', () => handleRecover(latestVM(vm)), { disabled: dis, key: k('primary') }));
+      row.append(menuFor(vm, [
+        { label: '复制错误信息', onClick: () => handleCopyError(latestVM(vm)) },
+        shareItem,
+      ]));
     } else {
       // 'unknown': the backend refuses start, delete and force-stop in this state.
       row.append(btn('复制错误信息', 'button button-primary', () => handleCopyError(latestVM(vm)), { key: k('primary') }));
@@ -1045,11 +1170,13 @@
       shares.map((s) => [s.id || null, s.name, s.path, Boolean(s.read_only), s.enabled !== false, Boolean(s.invalid)]),
       vm.last_error || null,
       revealedPasswords.get(vm.name) || '',
+      isStartingReservation(vm),
+      isStoppingProlonged(vm),
     ]);
   }
 
   function renderCard(vm) {
-    const card = el('article', `debian-card${vm.state === 'unknown' ? ' is-error' : ''}`);
+    const card = el('article', `debian-card${(vm.state === 'unknown' || vm.state === 'orphaned') ? ' is-error' : ''}`);
     card.id = `debian-card-${slug(vm.name)}`;
     card.setAttribute('aria-label', vm.name);
 
@@ -1066,7 +1193,15 @@
     const sl = sharesLine(vm);
     if (sl) card.append(sl);
 
-    if (vm.state === 'unknown') {
+    if (vm.state === 'orphaned') {
+      const box = el('div', 'debian-card-error');
+      box.append(
+        el('strong', '', '这台电脑的主控进程已退出，但还有残留进程占用运行锁。'),
+        el('span', '', vm.last_error || ''),
+        el('span', 'debian-card-error-next', '下一步：点击下方「强制停止残留进程」清理后再启动或删除。'),
+      );
+      card.append(box);
+    } else if (vm.state === 'unknown') {
       const box = el('div', 'debian-card-error');
       box.append(
         el('strong', '', '这台电脑的状态不对劲（可能上次没有正常退出）。为了安全，暂时不能启动或删除。'),
@@ -1074,6 +1209,9 @@
         el('span', 'debian-card-error-next', '下一步：点「复制错误信息」，发到交流群或 GitHub 问题区。'),
       );
       card.append(box);
+    } else if (vm.state === 'stopping' && isStoppingProlonged(vm)) {
+      const warn = el('p', 'debian-card-line is-warn', '关机耗时较长：可以点「重试关机」，或在「⋯」里选择「强制停止」。');
+      card.append(warn);
     } else if (vm.last_error) {
       card.append(el('p', 'debian-card-error', vm.last_error));
     }
@@ -1092,19 +1230,24 @@
     return { li, body };
   }
 
+  function phaseLabel(phase, fallback = '正在准备') {
+    return typeof phase === 'string' && Object.hasOwn(PHASES, phase) ? PHASES[phase] : fallback;
+  }
+
   function buildFailed(f) {
-    return Boolean(f.build && (f.build.phase === 'failed' || f.build.phase === 'interrupted') && !f.building);
+    return Boolean(f.build && (f.build.phase === 'failed' || f.build.phase === 'interrupted' || f.build.phase === 'cancelled') && !f.building);
   }
 
   function buildProgress(f, prefix) {
     const pct = Number(f.build.progress || 0);
     const wrap = el('div', 'debian-build-progress');
-    wrap.append(el('p', 'debian-step-progress-label', `${prefix}${PHASES[f.build.phase] || '正在准备'}…（总体进度 ${pct}%）`));
+    wrap.append(el('p', 'debian-step-progress-label', `${prefix}${phaseLabel(f.build.phase)}…（总体进度 ${pct}%）`));
     const prog = el('progress', 'debian-progress');
     prog.max = 100;
     prog.value = pct;
     wrap.append(prog);
     if (f.build.message) wrap.append(el('p', 'debian-step-progress-label', f.build.message));
+    wrap.append(btn('取消构建', 'button button-secondary', handleCancelGoldenBuild, { disabled: busy || Boolean(pollError), key: 'engine:cancel-build' }));
     return wrap;
   }
 
@@ -1117,7 +1260,7 @@
     if (f.building) {
       s1.body.append(buildProgress(f, ''));
     } else if (failed) {
-      s1.body.append(el('p', 'debian-step-error', `上次准备${PHASES[f.build.phase]}：${f.build.message || f.build.error || '原因未知'}`));
+      s1.body.append(el('p', 'debian-step-error', `上次准备${phaseLabel(f.build.phase, '未完成')}：${f.build.message || f.build.error || '原因未知'}`));
       s1.body.append(btn('重新准备', 'button button-primary', handleBuildGolden, { disabled: busy || Boolean(pollError), key: 'setup:build' }));
     } else {
       s1.body.append(btn('开始准备', 'button button-primary', handleBuildGolden, { disabled: busy || Boolean(pollError), key: 'setup:build' }));
@@ -1175,7 +1318,7 @@
       const selected = vm.name === selectedDebian;
       const item = btn('', selected ? 'nav-vm selected' : 'nav-vm', () => revealCard(vm.name), { key: `nav:${JSON.stringify(String(vm.name))}` });
       item.setAttribute('aria-current', String(selected));
-      const dotState = vm.state === 'running' ? 'running' : (vm.state === 'unknown' ? 'error' : (vm.state === 'stopped' ? '' : 'suspended'));
+      const dotState = vm.state === 'running' ? 'running' : ((vm.state === 'unknown' || vm.state === 'orphaned') ? 'error' : (vm.state === 'stopped' ? '' : 'suspended'));
       const dot = el('span', `nav-state ${dotState}`);
       dot.setAttribute('aria-hidden', 'true');
       item.append(el('span', 'nav-symbol', '▤'), el('span', 'nav-name', vm.name), dot);
@@ -1332,18 +1475,50 @@
     syncTartGroup();
   }
 
-  async function refresh() {
+  function syncStoppingTimers(vms) {
+    const now = Date.now();
+    const activeStopping = new Set();
+    for (const vm of vms) {
+      if (vm.state === 'stopping') {
+        activeStopping.add(vm.name);
+        if (!stoppingSince.has(vm.name)) stoppingSince.set(vm.name, now);
+      }
+    }
+    for (const name of stoppingSince.keys()) {
+      if (!activeStopping.has(name)) stoppingSince.delete(name);
+    }
+  }
+
+  async function refresh(force = false) {
+    if (!force && document.hidden) return;
+    if (refreshInFlight) {
+      if (!force) return refreshInFlight;
+      await refreshInFlight;
+    }
     if (!currentToken()) {
       render();
       return;
     }
+    const seq = ++refreshSeq;
+    const task = (async () => {
+      try {
+        const data = await req('/api/debian/state');
+        if (seq !== refreshSeq) return;
+        lastData = data;
+        syncStoppingTimers(Array.isArray(data?.vms) ? data.vms : []);
+        pollError = '';
+      } catch (err) {
+        if (seq !== refreshSeq) return;
+        pollError = err.message || '无法刷新状态';
+      }
+      render();
+    })();
+    refreshInFlight = task;
     try {
-      lastData = await req('/api/debian/state');
-      pollError = '';
-    } catch (err) {
-      pollError = err.message || '无法刷新状态';
+      await task;
+    } finally {
+      if (refreshInFlight === task) refreshInFlight = null;
     }
-    render();
   }
 
   // macOS (Tart) group.
@@ -1435,8 +1610,17 @@
     const version = document.getElementById('app-version');
     if (version) new MutationObserver(() => render()).observe(version, { childList: true, characterData: true, subtree: true });
 
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refresh();
+    });
+    window.addEventListener('gold-token-updated', () => {
+      refresh(true);
+    });
+
     render(true);
-    refresh();
-    setInterval(refresh, POLL_MS);
+    refresh(true);
+    setInterval(() => {
+      if (!document.hidden) refresh();
+    }, POLL_MS);
   });
 })();

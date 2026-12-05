@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Virtualization
 
@@ -188,16 +189,92 @@ do {
     }
     config.directorySharingDevices = fsDevices
 
-    // Serial console output (to private log file or stdout).
+    // Serial console output (to private log file via bounded draining Pipe, or stdout).
     let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
     let readPipe = Pipe()
+    let serialMaxBytes = 8 * 1024 * 1024
+    let serialOutputPipe: Pipe?
     let writeFH: FileHandle
     if !opts.serialLogPath.isEmpty {
-        FileManager.default.createFile(atPath: opts.serialLogPath, contents: nil, attributes: [.posixPermissions: 0o600])
-        writeFH = try FileHandle(forWritingTo: URL(fileURLWithPath: opts.serialLogPath))
+        let outPipe = Pipe()
+        serialOutputPipe = outPipe
+        writeFH = outPipe.fileHandleForWriting
+        let logFD = Darwin.open(opts.serialLogPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
+        guard logFD >= 0 else {
+            fputs("[GoldDebianVM] Failed to open serial log (errno=\(errno))\n", stderr)
+            exit(2)
+        }
+        let pipeReadHandle = outPipe.fileHandleForReading
+        let pipeReadFD = pipeReadHandle.fileDescriptor
+        let capNotice = Array("\n[GoldDebianVM] serial.log reached 8 MiB cap; draining and discarding further output.\n".utf8)
+        let contentLimit = max(0, serialMaxBytes - capNotice.count)
+        DispatchQueue(label: "gold.debian.serial-drain", qos: .utility).async {
+            var written = 0
+            var capReached = false
+            var buffer = [UInt8](repeating: 0, count: 16384)
+
+            func writeAll(_ bytes: UnsafeRawPointer, count: Int) -> Bool {
+                var offset = 0
+                while offset < count {
+                    let w = Darwin.write(logFD, bytes.advanced(by: offset), count - offset)
+                    if w > 0 {
+                        offset += w
+                    } else if w < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        return false
+                    }
+                }
+                return true
+            }
+
+            defer {
+                Darwin.close(logFD)
+                try? pipeReadHandle.close()
+            }
+
+            while true {
+                let n = Darwin.read(pipeReadFD, &buffer, buffer.count)
+                if n > 0 {
+                    if !capReached {
+                        let remaining = contentLimit - written
+                        if remaining > 0 {
+                            let toWrite = min(n, remaining)
+                            let ok = buffer.withUnsafeBytes { raw -> Bool in
+                                guard let base = raw.baseAddress else { return false }
+                                return writeAll(base, count: toWrite)
+                            }
+                            if ok {
+                                written += toWrite
+                            } else {
+                                capReached = true
+                            }
+                        }
+                        if !capReached && (n > remaining || written >= contentLimit) {
+                            capReached = true
+                            capNotice.withUnsafeBytes { raw in
+                                if let base = raw.baseAddress, raw.count > 0 {
+                                    _ = writeAll(base, count: raw.count)
+                                }
+                            }
+                        }
+                    }
+                    // After hitting the 8 MiB cap, always keep draining and discarding pipe data
+                    // so the 64 KiB pipe buffer never fills and blocks guest /dev/hvc0 writes.
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
     } else {
+        serialOutputPipe = nil
         writeFH = FileHandle.standardOutput
     }
+    _ = serialOutputPipe
     serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: readPipe.fileHandleForReading,
                                                          fileHandleForWriting: writeFH)
     config.serialPorts = [serial]

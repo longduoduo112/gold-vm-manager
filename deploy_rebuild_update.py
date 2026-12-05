@@ -25,6 +25,7 @@ def digest(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
 def main():
+    raise SystemExit('obsolete: use install_app.py to build and install a signed app bundle')
     os.umask(0o077)
     assert APP.resolve(strict=True)==APP and not APP.is_symlink()
     assert not BACKUP.exists()

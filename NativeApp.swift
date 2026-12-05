@@ -1,6 +1,7 @@
 import AppKit
 import WebKit
 import Foundation
+import Darwin
 import ApplicationServices
 import CoreGraphics
 
@@ -12,6 +13,10 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
     private var initialization: GuestInitializationDriver?
     private var credentials: GuestInitializationDriver.Credentials?
     private var connecting = false
+    private var sheetPresented = false
+    private var cancellingInitialization = false
+    private var teardownGeneration: UInt64 = 0
+    private var teardownTask: Task<Void, Never>?
     private var powerActivity: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -43,6 +48,7 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         let config = WKWebViewConfiguration()
         config.userContentController.add(self,name:"startGuestInitialization")
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "openGitHubLogin")
+        config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "saveYamlTemplate")
         web = WKWebView(frame:window.contentView!.bounds,configuration:config)
         web.autoresizingMask = [.width,.height]; web.navigationDelegate = self
         window.contentView!.addSubview(web)
@@ -64,15 +70,41 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
             p.executableURL = URL(fileURLWithPath:"/usr/bin/python3"); p.arguments = [script.path,"--emit-url"]
             p.environment = ["HOME":FileManager.default.homeDirectoryForCurrentUser.path,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin","LANG":"en_US.UTF-8","PYTHONNOUSERSITE":"1","PYTHONDONTWRITEBYTECODE":"1"]
             p.standardOutput = output; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
+            let stateLock = NSLock()
+            var timedOut = false
             var result: URL?
             do {
-                try p.run(); let data = output.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-                if p.terminationStatus == 0, let text = String(data:data,encoding:.utf8)?.trimmingCharacters(in:.whitespacesAndNewlines),
-                   let url = URL(string:text), url.scheme == "http", url.host == "127.0.0.1", url.port == 18765, url.fragment?.hasPrefix("token=") == true { result = url }
+                try p.run()
+                let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                watchdog.schedule(deadline: .now() + .seconds(15))
+                watchdog.setEventHandler {
+                    stateLock.lock()
+                    timedOut = true
+                    stateLock.unlock()
+                    if p.isRunning { p.terminate() }
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(1)) {
+                        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+                    }
+                }
+                watchdog.resume()
+                defer { watchdog.cancel() }
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                stateLock.lock()
+                let didTimeout = timedOut
+                stateLock.unlock()
+                if !didTimeout, p.terminationStatus == 0,
+                   let text = String(data:data,encoding:.utf8)?.trimmingCharacters(in:.whitespacesAndNewlines),
+                   let url = URL(string:text), url.scheme == "http", url.host == "127.0.0.1", url.port == 18765,
+                   url.fragment?.hasPrefix("token=") == true { result = url }
             } catch { /* No raw process output/credential is logged. */ }
+            stateLock.lock()
+            let didTimeout = timedOut
+            stateLock.unlock()
             DispatchQueue.main.async {
                 guard let self = self else { return }; self.connecting = false
                 if let url = result { self.web.load(URLRequest(url:url)) }
+                else if didTimeout { self.placeholder.stringValue = "连接本机服务超时（15 秒）。请按 ⌘R 重连；不会关闭网络防护。" }
                 else { self.placeholder.stringValue = "本机服务未就绪。请查看私有日志，或按 ⌘R 重连；不会关闭网络防护。" }
             }
         }
@@ -93,26 +125,84 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
-        guard message.name == "openGitHubLogin", message.frameInfo.isMainFrame,
+        guard message.frameInfo.isMainFrame,
               let origin = message.frameInfo.request.url,
-              origin.scheme == "http", origin.host == "127.0.0.1", origin.port == 18765,
-              let body = message.body as? [String: Any], body.isEmpty else {
+              origin.scheme == "http", origin.host == "127.0.0.1", origin.port == 18765 else {
             replyHandler(nil, "请求来源无效"); return
         }
-        // Fixed GitHub device-login page only. Never forward the local bearer
-        // token, accept an arbitrary destination, or load GitHub in our WebView.
-        let opened = NSWorkspace.shared.open(URL(string: "https://github.com/login/device")!)
-        replyHandler(opened, nil)
+        if message.name == "openGitHubLogin" {
+            guard let body = message.body as? [String: Any], body.isEmpty else {
+                replyHandler(nil, "请求来源无效"); return
+            }
+            // Fixed GitHub device-login page only. Never forward the local bearer
+            // token, accept an arbitrary destination, or load GitHub in our WebView.
+            let opened = NSWorkspace.shared.open(URL(string: "https://github.com/login/device")!)
+            replyHandler(opened, nil)
+            return
+        }
+        if message.name == "saveYamlTemplate" {
+            guard let body = message.body as? [String: Any],
+                  Set(body.keys) == Set(["content", "filename"]),
+                  let content = body["content"] as? String,
+                  let filename = body["filename"] as? String,
+                  !content.isEmpty, content.utf8.count <= 262_144,
+                  content.unicodeScalars.allSatisfy({ $0 == "\t" || $0 == "\n" || $0 == "\r" || ($0.value >= 0x20 && $0.value != 0x7f) }),
+                  !filename.contains(".."),
+                  filename.range(of: "^[A-Za-z0-9._-]{1,64}\\.(yaml|yml|json)$", options: .regularExpression) != nil else {
+                replyHandler(nil, "模板内容或文件名无效"); return
+            }
+            guard !sheetPresented, window.attachedSheet == nil else {
+                replyHandler(nil, "已有对话框打开，请先完成或关闭当前对话框"); return
+            }
+            sheetPresented = true
+            let panel = NSSavePanel()
+            panel.title = "保存节点填写模板"
+            panel.nameFieldStringValue = filename
+            panel.canCreateDirectories = true
+            panel.isExtensionHidden = false
+            panel.beginSheetModal(for: window) { [weak self] response in
+                self?.sheetPresented = false
+                guard response == .OK, let destination = panel.url else {
+                    replyHandler(false, nil); return
+                }
+                do {
+                    try Data(content.utf8).write(to: destination, options: .atomic)
+                    replyHandler(true, nil)
+                } catch {
+                    replyHandler(nil, "无法保存模板文件")
+                }
+            }
+            return
+        }
+        replyHandler(nil, "未知桥接请求")
     }
 
     private func ownedJSON(_ url: URL) throws -> [String:Any] {
         guard url.resolvingSymlinksInPath().path == url.path else { throw NSError(domain:"PrivatePath",code:1) }
-        let attributes = try FileManager.default.attributesOfItem(atPath:url.path)
-        guard attributes[.type] as? FileAttributeType == .typeRegular,
-              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
-              ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o777) & 0o077 == 0,
-              ((attributes[.size] as? NSNumber)?.intValue ?? Int.max) <= 1048576 else { throw NSError(domain:"PrivateFile",code:1) }
-        guard let d = try JSONSerialization.jsonObject(with:Data(contentsOf:url)) as? [String:Any] else { throw NSError(domain:"PrivateJSON",code:1) }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw NSError(domain:"PrivateFile",code:1) }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_nlink == 1,
+              info.st_uid == getuid(),
+              (info.st_mode & 0o077) == 0,
+              info.st_size >= 0,
+              info.st_size <= 1_048_576 else { throw NSError(domain:"PrivateFile",code:2) }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw NSError(domain:"PrivateFile",code:3)
+            }
+            if n == 0 { break }
+            if data.count + n > 1_048_576 { throw NSError(domain:"PrivateFile",code:4) }
+            data.append(contentsOf: buffer[0..<n])
+        }
+        guard let d = try JSONSerialization.jsonObject(with:data) as? [String:Any] else { throw NSError(domain:"PrivateJSON",code:1) }
         return d
     }
 
@@ -132,7 +222,8 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
               let u = message.frameInfo.request.url,u.scheme == "http",u.host == "127.0.0.1",u.port == 18765,
               let body = message.body as? [String:Any],Set(body.keys) == Set(["vm_id","setup_profile"]),
               let vm = body["vm_id"] as? String,var profileObject = body["setup_profile"] as? [String:Any] else { return }
-        guard initialization == nil else { notice("已有初始化正在运行，请先停止或等待完成。");return }
+        guard initialization == nil, !cancellingInitialization else { notice("已有初始化正在运行或停止中，请稍候。");return }
+        guard !sheetPresented, window.attachedSheet == nil else { return }
         let keys:Set<String> = ["version","language","country","timezone","location_services","skip_migration","skip_apple_account","share_analytics"]
         guard Set(profileObject.keys) == keys else { notice("初始化模板无效；此桥接不接收密码。");return }
         do {
@@ -151,18 +242,29 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
     }
 
     @objc private func checkInitializationPermissions() { permissionNotice() }
+    private func presentSheet(_ alert: NSAlert, completion: ((NSApplication.ModalResponse) -> Void)? = nil) {
+        guard !sheetPresented, window.attachedSheet == nil else { return }
+        sheetPresented = true
+        alert.beginSheetModal(for: window) { [weak self] response in
+            self?.sheetPresented = false
+            completion?(response)
+        }
+    }
+
     private func permissionNotice() {
         let accessibility=AXIsProcessTrusted(),screenRecording=CGPreflightScreenCaptureAccess()
         let a=NSAlert();a.messageText="Gold VM 管理器 · 当前进程权限自检"
         a.informativeText="辅助功能：\(accessibility ? "已生效" : "未生效")\n屏幕录制：\(screenRecording ? "已生效" : "未生效")\n\n结果来自管理器当前进程自己的系统 API，不使用 DSH／终端的授权代替。未打开密码表单、未操作 VM，也不会修改权限数据库。屏录仅用于客机画面识别，不采集麦克风。"
-        if accessibility && screenRecording {a.addButton(withTitle:"知道了");a.beginSheetModal(for:window,completionHandler:nil);return}
+        if accessibility && screenRecording {a.addButton(withTitle:"知道了");presentSheet(a);return}
         a.addButton(withTitle:"请求屏幕录制授权");a.addButton(withTitle:"打开屏幕录制设置");a.addButton(withTitle:"打开辅助功能设置");a.addButton(withTitle:"取消")
-        a.beginSheetModal(for:window){[weak self] response in
+        presentSheet(a){[weak self] response in
             if response == .alertFirstButtonReturn {
                 // User-initiated, public TCC request from THIS App. No capture,
                 // database edit, permission bypass, or private field access.
                 let allowed=CGRequestScreenCaptureAccess()
-                self?.notice(allowed ? "屏录请求已获准。请退出并重新打开管理器，然后再自检；VM 不需关闭。" : "屏录尚未生效。请在系统提示／隐私与安全中为当前 Gold VM 管理器本人授权，再重开管理器自检；不要改其他应用权限。")
+                DispatchQueue.main.async {
+                    self?.notice(allowed ? "屏录请求已获准。请退出并重新打开管理器，然后再自检；VM 不需关闭。" : "屏录尚未生效。请在系统提示／隐私与安全中为当前 Gold VM 管理器本人授权，再重开管理器自检；不要改其他应用权限。")
+                }
             } else if response == .alertSecondButtonReturn {NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)}
             else if response == .alertThirdButtonReturn {NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)}
         }
@@ -183,14 +285,18 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         let terms=NSButton(checkboxWithTitle:"我已阅读并授权同意 macOS 软件许可条款",target:nil,action:nil)
         terms.frame=NSRect(x:0,y:25,width:460,height:25);terms.state = .off;view.addSubview(terms)
         alert.accessoryView=view
-        alert.beginSheetModal(for:window) { [weak self] response in
+        presentSheet(alert) { [weak self] response in
             guard let self=self else{return}
             defer { password.stringValue="";confirm.stringValue="" }
             guard response == .alertFirstButtonReturn else{return}
-            guard password.stringValue == confirm.stringValue,!password.stringValue.isEmpty else { self.notice("两次密码不一致或为空。未操作客机，请重新打开安全输入。");return }
+            guard password.stringValue == confirm.stringValue,!password.stringValue.isEmpty else {
+                DispatchQueue.main.async { self.notice("两次密码不一致或为空。未操作客机，请重新打开安全输入。") }; return
+            }
             let ascii: (String)->Bool = { !$0.isEmpty && $0.unicodeScalars.allSatisfy{(32...126).contains(Int($0.value))} }
             guard ascii(fullname.stringValue),username.stringValue.range(of:"^[a-z][a-z0-9_]{0,31}$",options:.regularExpression) != nil,
-                  ascii(password.stringValue),(4...128).contains(password.stringValue.count),password.stringValue == password.stringValue.trimmingCharacters(in:.whitespacesAndNewlines) else { self.notice("当前物理键盘自动化只支持上述 ASCII 名称/密码规则，未操作客机。");return }
+                  ascii(password.stringValue),(4...128).contains(password.stringValue.count),password.stringValue == password.stringValue.trimmingCharacters(in:.whitespacesAndNewlines) else {
+                DispatchQueue.main.async { self.notice("当前物理键盘自动化只支持上述 ASCII 名称/密码规则，未操作客机。") }; return
+            }
             var chosen = profile;chosen.allow_license_agreement = terms.state == .on
             let secret=GuestInitializationDriver.Credentials(fullname:fullname.stringValue,username:username.stringValue,password:password.stringValue)
             let driver=GuestInitializationDriver();self.credentials=secret;self.initialization=driver
@@ -230,12 +336,48 @@ final class Delegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
     }
 
     private func publish(vm:String,phase:String,code:String) {
-        guard let data=try? JSONSerialization.data(withJSONObject:["vm":vm,"phase":phase,"code":code]),let json=String(data:data,encoding:.utf8) else{return}
-        web.evaluateJavaScript("window.dispatchEvent(new CustomEvent('gold-initialization-status',{detail:"+json+"}));",completionHandler:nil)
+        web.callAsyncJavaScript(
+            "window.dispatchEvent(new CustomEvent('gold-initialization-status', { detail: { vm: vm, phase: phase, code: code } }));",
+            arguments: ["vm": vm, "phase": phase, "code": code],
+            in: nil,
+            in: .page,
+            completionHandler: nil
+        )
     }
-    private func notice(_ text:String) { let a=NSAlert();a.messageText="Gold VM Manager";a.informativeText=text;a.addButton(withTitle:"知道了");a.beginSheetModal(for:window,completionHandler:nil) }
-    @objc func cancelInitialization() { initialization?.cancel();credentials?.clear();credentials=nil;initialization=nil;if let activity=powerActivity{ProcessInfo.processInfo.endActivity(activity);powerActivity=nil} }
-    @objc func reloadInterface() { cancelInitialization();connect() }
+    private func notice(_ text:String) { let a=NSAlert();a.messageText="Gold VM Manager";a.informativeText=text;a.addButton(withTitle:"知道了");presentSheet(a) }
+    private func cancelInitializationAsync() -> Task<Void, Never> {
+        let previous = teardownTask
+        let driver = initialization
+        let secret = credentials
+        let activity = powerActivity
+        initialization = nil
+        credentials = nil
+        powerActivity = nil
+        secret?.clear()
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        teardownGeneration &+= 1
+        let gen = teardownGeneration
+        cancellingInitialization = true
+        let next = Task { @MainActor [weak self] in
+            await previous?.value
+            if let driver {
+                await driver.cancelAndWait()
+            }
+            guard let self, self.teardownGeneration == gen else { return }
+            self.teardownTask = nil
+            self.cancellingInitialization = false
+        }
+        teardownTask = next
+        return next
+    }
+    @objc func cancelInitialization() { _ = cancelInitializationAsync() }
+    @objc func reloadInterface() {
+        let waitTask = cancelInitializationAsync()
+        Task { @MainActor [weak self] in
+            await waitTask.value
+            self?.connect()
+        }
+    }
     func applicationWillTerminate(_ notification:Notification) { cancelInitialization() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool { true }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool { window.makeKeyAndOrderFront(nil);return true }

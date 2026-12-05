@@ -12,12 +12,22 @@
     if (!button || !dialog) return { refresh() {} };
     let flow = null, timer = null, generation = 0, starting = false, cancelling = false;
     let completed = false, checking = false, lastCheck = 0, autoPrompted = false;
+    const DISMISSED_KEY = 'gold-project-star-dismissed';
     const messages = {
       denied: '你已取消 GitHub 授权。没有完成 Star，可重新尝试。',
       expired: '授权码已过期，请重新获取授权码。',
       cancelled: '已结束本次授权。',
       error: '未能确认 Star 成功。请检查网络后重新授权。',
     };
+
+    function isDismissed() {
+      try { return browser.localStorage?.getItem(DISMISSED_KEY) === '1'; }
+      catch (_) { return false; }
+    }
+    function markDismissed() {
+      try { browser.localStorage?.setItem(DISMISSED_KEY, '1'); }
+      catch (_) { /* Private browsing / storage disabled. */ }
+    }
 
     function stopTimer() { if (timer !== null) timers.clearTimeout(timer); timer = null; }
     function prompt(waiting = false) {
@@ -53,7 +63,9 @@
       } else {
         stopTimer();
         $('code').textContent = '';
-        $('status').textContent = messages[result.status] || '授权仅用于本次 Star，App 不保存 GitHub 登录凭据。';
+        $('status').textContent = (typeof result.status === 'string' && Object.hasOwn(messages, result.status))
+          ? messages[result.status]
+          : '授权仅用于本次 Star，App 不保存 GitHub 登录凭据。';
       }
     }
     function schedule(seconds) {
@@ -85,7 +97,7 @@
         if (result.status === 'starred') { completed = true; button.hidden = true; }
         else {
           prompt(result.status === 'pending');
-          if (autoOpen && !autoPrompted && !dialog.open && !document.querySelector?.('dialog[open]')) {
+          if (autoOpen && !autoPrompted && !isDismissed() && !dialog.open && !document.querySelector?.('dialog[open]')) {
             autoPrompted = true;
             dialog.showModal();
             showState(result, true);
@@ -109,45 +121,62 @@
       if (starting || cancelling || completed) return;
       starting = true;
       generation += 1;
+      const current = generation;
       stopTimer();
       $('start').disabled = true;
-      $('cancel').disabled = true;
-      $('close').disabled = true;
       $('status').textContent = '正在获取 GitHub 授权码…';
       try {
-        showState(await api('/api/project-star/start', {
+        const result = await api('/api/project-star/start', {
           method: 'POST', body: { acknowledge_star: true }, timeout: 30000,
-        }), true);
+        });
+        if (current !== generation || !dialog.open) return;
+        showState(result, true);
         if (flow) $('login').focus();
       } catch (error) {
+        if (current !== generation || !dialog.open) return;
         prompt(false);
         $('status').textContent = error.message || '无法开始授权，请稍后重试。';
       } finally {
-        starting = false;
-        $('start').disabled = false;
-        $('cancel').disabled = false;
-        $('close').disabled = false;
+        if (current === generation) {
+          starting = false;
+          $('start').disabled = false;
+        }
       }
     }
 
     async function cancel() {
-      if (starting || cancelling) return;
-      cancelling = true;
+      markDismissed();
       generation += 1;
       stopTimer();
-      const id = flow;
-      $('status').textContent = '正在结束本次授权…';
-      try {
-        if (id) {
-          const result = await api('/api/project-star/cancel', { method: 'POST', body: { flow_id: id }, timeout: 30000 });
-          if (result.status === 'starred') finish(result);
-        }
+      starting = false;
+      $('start').disabled = false;
+      if (cancelling) {
         flow = null;
         prompt(false);
         if (dialog.open) dialog.close();
+        return;
+      }
+      cancelling = true;
+      const id = flow;
+      flow = null;
+      prompt(false);
+      if (!id) {
+        cancelling = false;
+        if (dialog.open) dialog.close();
+        return;
+      }
+      $('status').textContent = '正在结束本次授权…';
+      try {
+        const result = await api('/api/project-star/cancel', { method: 'POST', body: { flow_id: id }, timeout: 30000 });
+        if (result && result.status === 'starred') finish(result);
       } catch (_) {
-        $('status').textContent = '暂时无法确认取消结果，已停止继续查询。请稍后再次关闭。';
-      } finally { cancelling = false; }
+        // Backend unreachable or cancel failed: still clear local flow and close modal so user is never trapped.
+      } finally {
+        flow = null;
+        cancelling = false;
+        prompt(false);
+        if (dialog.open) dialog.close();
+      }
     }
 
     button.addEventListener('click', open);

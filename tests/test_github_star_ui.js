@@ -163,3 +163,98 @@ test('autoOpen shows the Star dialog once when unstarred and stays quiet once st
   assert.equal(n('dialog').open, false);
   assert.equal(n().hidden, true);
 });
+
+test('closing or cancelling while disconnected or while start is in flight never traps the user', async () => {
+  // 1. Cancel endpoint fails while disconnected: still clears flow and closes modal
+  const f1 = fixture();
+  await f1.pending();
+  f1.responses.push(new Error('network disconnected'));
+  await f1.controller.cancel();
+  assert.equal(f1.n('dialog').open, false);
+  assert.equal(f1.n().dataset.state, 'ready');
+  assert.equal(f1.scheduled.size, 0);
+
+  // 2. Escape / close while starting === true immediately closes and ignores late start response
+  const nodes = new Map();
+  function n(name = '') {
+    if (!nodes.has(name)) nodes.set(name, {
+      hidden: name === '', open: false, disabled: false, dataset: {}, textContent: '', listeners: {},
+      addEventListener(event, fn) { this.listeners[event] = fn; },
+      async click(event = {}) { return this.listeners.click?.(event); },
+      showModal() { this.open = true; },
+      close() { this.open = false; this.listeners.close?.(); },
+      focus() {},
+    });
+    return nodes.get(name);
+  }
+  let resolveStart;
+  const ctrl = mount({
+    document: { getElementById(id) { return n(id.replace(/^project-star-?/, '')); } },
+    api: async (route) => {
+      if (route === '/api/project-star') return { ok: true, status: 'idle', configured: true };
+      if (route === '/api/project-star/start') return new Promise(r => { resolveStart = r; });
+      throw new Error('unexpected ' + route);
+    },
+    toast() {},
+    browser: { navigator: { clipboard: { writeText: async () => {} } } },
+    timers: { setTimeout() { return 1; }, clearTimeout() {} },
+  });
+  await ctrl.open();
+  const startPromise = ctrl.start();
+  assert.equal(n('close').disabled, false);
+  assert.equal(n('cancel').disabled, false);
+  // Trigger Escape cancel event while starting === true
+  let prevented = false;
+  n('dialog').listeners.cancel({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(n('dialog').open, false);
+  // Late response from start must be ignored and not reopen or populate waiting state
+  resolveStart({ ok: true, status: 'pending', flow_id: 'late-flow', user_code: 'LATE-CODE', retry_after: 5 });
+  await startPromise;
+  assert.equal(n('dialog').open, false);
+  assert.equal(n().dataset.state, 'ready');
+});
+
+test('manual dismiss is persisted in localStorage to suppress repeat autoOpen while keeping manual open available', async () => {
+  const store = new Map();
+  const storage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+  };
+  function makeInstance() {
+    const nodes = new Map();
+    const n = (name = '') => {
+      if (!nodes.has(name)) nodes.set(name, {
+        hidden: name === '', open: false, disabled: false, dataset: {}, textContent: '', listeners: {},
+        addEventListener(event, fn) { this.listeners[event] = fn; },
+        showModal() { this.open = true; },
+        close() { this.open = false; this.listeners.close?.(); },
+        focus() {},
+      });
+      return nodes.get(name);
+    };
+    const ctrl = mount({
+      document: { getElementById(id) { return n(id.replace(/^project-star-?/, '')); }, querySelector() { return null; } },
+      api: async () => ({ ok: true, status: 'idle', configured: true }),
+      toast() {},
+      browser: { localStorage: storage, navigator: { clipboard: { writeText: async () => {} } } },
+      timers: { setTimeout() { return 1; }, clearTimeout() {} },
+      autoOpen: true,
+    });
+    return { n, ctrl };
+  }
+  const first = makeInstance();
+  await first.ctrl.refresh();
+  assert.equal(first.n('dialog').open, true);
+  await first.ctrl.cancel();
+  assert.equal(first.n('dialog').open, false);
+  assert.equal(first.n().hidden, false);
+
+  // New session: autoOpen respects persisted dismissal, but manual open() still works
+  const second = makeInstance();
+  await second.ctrl.refresh();
+  assert.equal(second.n('dialog').open, false);
+  assert.equal(second.n().hidden, false);
+  await second.ctrl.open();
+  assert.equal(second.n('dialog').open, true);
+});

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import sys
@@ -142,7 +143,8 @@ class DebianPolicyAndMacOSCompatibilityTests(unittest.TestCase):
 
 class DebianRegistryAndControllerTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='gold-deb-test-', dir='/private/tmp')).resolve(strict=True)
+        tmp_base = '/private/tmp' if Path('/private/tmp').is_dir() else tempfile.gettempdir()
+        self.root = Path(tempfile.mkdtemp(prefix='gold-deb-test-', dir=tmp_base)).resolve(strict=True)
         self.root.chmod(0o700)
         self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))
         self.home = self.root / 'home'
@@ -364,7 +366,7 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
             }
         managed_registry.write_private(dreg.registry_path(self.state_dir), {'version': 1, 'vms': fake_vms})
         with self.assertRaises(dreg.DebianRegistryError) as ctx:
-            dreg.create_debian_vm(self.state_dir, name='vm-65')
+            dreg.create_debian_vm(self.state_dir, name='vm-65', cpus=2)
         self.assertEqual(ctx.exception.code, 'registry_limit')
         # Registry remains readable with 64 entries.
         self.assertEqual(len(dreg.load_debian_registry(self.state_dir)['vms']), dreg.MAX_DEBIAN_VMS)
@@ -374,7 +376,7 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
         artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
         ephemeral = self.home / 'ephemeral-dir'
         ephemeral.mkdir(mode=0o700)
-        vm = dreg.create_debian_vm(self.state_dir, name='deb-share-test')
+        vm = dreg.create_debian_vm(self.state_dir, name='deb-share-test', cpus=2)
         dreg.save_debian_shares(
             self.state_dir,
             'deb-share-test',
@@ -394,7 +396,7 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
         # P1-3 guard: single atomic vpn-bundle.json and idempotent retry with same ticket.
         artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
         ticket = self._issue_vpn_ticket()
-        vm = dreg.create_debian_vm(self.state_dir, name='deb-alpha', cpus=4, memory_gib=4, vpn_configuration_id=ticket)
+        vm = dreg.create_debian_vm(self.state_dir, name='deb-alpha', cpus=2, memory_gib=4, vpn_configuration_id=ticket)
         bundle = dreg.read_vpn_bundle(self.state_dir, vm['vm_id'])
         self.assertIsNotNone(bundle)
         self.assertEqual(bundle['mihomo_config']['rules'], ['MATCH,PROXY'])
@@ -408,7 +410,7 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
         self.assertTrue(res1['ok'] and res2['ok'])
 
     def test_bootstrap_requires_debian_vz_capability(self):
-        # P1-6 guard: upgraded bootstrap rejects old controller without capabilities.debian_vz.
+        # P1-6 + NEW-M-1 guard: upgraded bootstrap checks /api/health + instance + capabilities.debian_vz.
         info_file = self.state_dir / 'server.json'
         managed_registry.write_private(info_file, {
             'version': 1, 'app': 'gold-vm-manager', 'pid': os.getpid(),
@@ -422,15 +424,21 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self, *a): pass
 
-        old_state = {'ok': True, 'app': {'name': 'Gold VM Manager', 'version': bootstrap.CONTROLLER_VERSION}, 'capabilities': {}}
-        new_state = {'ok': True, 'app': {'name': 'Gold VM Manager', 'version': bootstrap.CONTROLLER_VERSION}, 'capabilities': {'debian_vz': True}}
+        old_health = {'ok': True, 'app': 'gold-vm-manager', 'version': bootstrap.CONTROLLER_VERSION, 'instance': 'i1', 'capabilities': {}}
+        wrong_inst = {'ok': True, 'app': 'gold-vm-manager', 'version': bootstrap.CONTROLLER_VERSION, 'instance': 'other', 'capabilities': {'debian_vz': True}}
+        new_health = {'ok': True, 'app': 'gold-vm-manager', 'version': bootstrap.CONTROLLER_VERSION, 'instance': 'i1', 'capabilities': {'debian_vz': True}}
 
         with patch.object(bootstrap, 'STATE', self.state_dir), \
-                patch.object(bootstrap.OPENER, 'open', return_value=_Resp(old_state)):
+                patch.object(bootstrap.OPENER, 'open', return_value=_Resp(old_health)) as open_mock:
+            self.assertIsNone(bootstrap.running_info(required_version=bootstrap.CONTROLLER_VERSION, required_debian=True))
+            self.assertTrue(open_mock.call_args.args[0].full_url.endswith('/api/health'))
+
+        with patch.object(bootstrap, 'STATE', self.state_dir), \
+                patch.object(bootstrap.OPENER, 'open', return_value=_Resp(wrong_inst)):
             self.assertIsNone(bootstrap.running_info(required_version=bootstrap.CONTROLLER_VERSION, required_debian=True))
 
         with patch.object(bootstrap, 'STATE', self.state_dir), \
-                patch.object(bootstrap.OPENER, 'open', return_value=_Resp(new_state)):
+                patch.object(bootstrap.OPENER, 'open', return_value=_Resp(new_health)):
             self.assertIsNotNone(bootstrap.running_info(required_version=bootstrap.CONTROLLER_VERSION, required_debian=True))
 
     def test_install_app_package_closure_passes(self):
@@ -458,6 +466,7 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
             'debian_create': lambda _self, p: _wrap(ctrl.create_vm)(p),
             'debian_shares': lambda _self, vm, p: _wrap(ctrl.save_shares)(vm, p),
             'debian_build_golden': lambda _self, p: _wrap(ctrl.start_golden_build)(p),
+            'debian_cancel_golden': lambda _self, p: _wrap(ctrl.cancel_golden_build)(p),
             'debian_delete': lambda _self, vm, p: _wrap(ctrl.delete_vm)(vm, p),
         })()
         server = manager.AppServer(('127.0.0.1', 0), fake_mgr, 'secret-token-123', 'inst-1')
@@ -507,16 +516,314 @@ class DebianRegistryAndControllerTests(unittest.TestCase):
         })
         self.assertEqual(status, 200)
 
-        # Build endpoint with mocked verified gvproxy & worker
+        # Build endpoint with mocked verified gvproxy & worker + cancel endpoint
         fake_proc = type('FakeProc', (), {'pid': os.getpid()})()
         with patch.object(artifacts, 'locate_gvproxy', return_value=Path('/fake/verified/gvproxy')), \
                 patch.object(debian_engine.subprocess, 'Popen', return_value=fake_proc) as popen_mock, \
-                patch.object(ctrl, '_builder_alive', return_value=True):
+                patch.object(ctrl, '_builder_pid', return_value=os.getpid()):
             status, _, raw = _http('POST', '/api/debian/golden/build', {'disk_gib': 16, 'proxy_port': 7897})
             self.assertEqual(status, 202)
             self.assertIn('--status-file', popen_mock.call_args.args[0])
             status, _, _ = _http('POST', '/api/debian/golden/build', {'disk_gib': 16, 'proxy_port': 7897})
             self.assertEqual(status, 409)
+
+            with patch.object(debian_engine.os, 'getpgid', return_value=99999), \
+                    patch.object(debian_engine.os, 'getpgrp', return_value=11111), \
+                    patch.object(debian_engine.os, 'killpg') as killpg_mock:
+                status, _, cancel_raw = _http('POST', '/api/debian/golden/cancel', {})
+                self.assertEqual(status, 200)
+                self.assertTrue(json.loads(cancel_raw.decode('utf-8'))['ok'])
+                killpg_mock.assert_called_once_with(99999, signal.SIGTERM)
+
+    def test_pure_python_vnc_des_matches_rfc6143_vectors(self):
+        # L-6 guard: pure-Python DES-ECB matches RFC 6143 / TigerVNC fixed key without Ruby.
+        vectors = {
+            'password': 'dbd83cfd727a1458',
+            '12345678': 'f0e43164f6c2e373',
+            'Ab!9@z#Q': '01865c9bcd4a7ba5',
+            '': '5ab2cdc0badcaf13',
+            'a': 'd8d1e367e1d17646',
+            '1234567890extra': 'f0e43164f6c2e373',
+        }
+        for pw, expected_hex in vectors.items():
+            with self.subTest(pw=pw):
+                self.assertEqual(debian_engine._vnc_des_obfuscate(pw).hex(), expected_hex)
+
+        # Verify _open_tigervnc never invokes /usr/bin/ruby.
+        with patch.object(debian_engine.subprocess, 'run', side_effect=AssertionError('ruby forbidden')), \
+                patch.object(debian_engine.subprocess, 'Popen') as popen_mock:
+            popen_mock.return_value = type('P', (), {'wait': lambda _s: 0})()
+            debian_engine._open_tigervnc(Path('/test/vncviewer'), 5910, 'password')
+            popen_mock.assert_called_once()
+            self.assertEqual(popen_mock.call_args.args[0][0], '/test/vncviewer')
+
+    def test_vnc_password_entropy_port_probing_and_atomic_delete_purge(self):
+        # M-2 + M-13 + NEW-L-5 guard: 8-char 94-ASCII password, live port probe, atomic trash + vpn_store.purge.
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
+        occupant = None
+        occupied_port = None
+        for port in range(dreg.VNC_PORT_MIN, dreg.VNC_PORT_MAX):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(('127.0.0.1', port))
+                s.listen(1)
+                occupant = s
+                occupied_port = port
+                break
+            except OSError:
+                s.close()
+        self.assertIsNotNone(occupant, 'Expected at least one free VNC port in pool')
+        self.addCleanup(occupant.close)
+
+        vm = dreg.create_debian_vm(self.state_dir, name='deb-port-test', cpus=2, memory_gib=4)
+        self.assertNotEqual(vm['vnc_port'], occupied_port)
+        pw = dreg.read_vnc_password(self.state_dir, vm['vm_id'])
+        self.assertEqual(len(pw), 8)
+        self.assertTrue(all(ch in dreg.VNC_PASSWORD_ALPHABET for ch in pw))
+        self.assertEqual(len(dreg.VNC_PASSWORD_ALPHABET), 94)
+
+        purged = []
+        with patch.object(vpn_store, 'purge', side_effect=lambda sd, *, vm_ids=(), **kw: purged.append((sd, vm_ids))):
+            res = dreg.delete_debian_vm(self.state_dir, 'deb-port-test', confirm_name='deb-port-test', acknowledge_erase=True)
+        self.assertTrue(res['ok'])
+        self.assertEqual(purged, [(self.state_dir, (vm['vm_id'],))])
+        self.assertFalse(dreg.vm_dir(self.state_dir, vm['vm_id']).exists())
+        self.assertEqual(list(dreg.vms_root(self.state_dir).glob('.trash-*')), [])
+
+    def test_orphaned_state_detection_and_safe_recover(self):
+        # H-2 + NEW-L-4 guard: dead launcher + verified helper --disk => orphaned; recover signals helper+gvproxy and cleans run dirs.
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
+        events = []
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT, event_cb=lambda *a: events.append(a))
+        vm = ctrl.create_vm({'name': 'orphan-vm', 'cpus': 2, 'memory_gib': 4})['vm']
+        vm_id = vm['vm_id']
+        vdir = dreg.vm_dir(self.state_dir, vm_id)
+        expected_disk = str(vdir / 'disk.raw')
+
+        run_dir = artifacts.tmp_root(self.state_dir) / f'run-{vm_id[:8]}-abc123'
+        run_dir.mkdir(mode=0o700)
+        gv_cfg = run_dir / 'gv.yaml'
+        gv_cfg.write_text('stack: {}\n', encoding='utf-8')
+        other_run = artifacts.tmp_root(self.state_dir) / 'run-deadbeef-keep'
+        other_run.mkdir(mode=0o700)
+
+        helper_pid = 42001
+        gv_pid = 42002
+        launcher_pid = 42000
+        managed_registry.write_private(vdir / 'status.json', {
+            'version': 1,
+            'vm_id': vm_id,
+            'state': 'running',
+            'launcher_pid': launcher_pid,
+            'vm_pid': helper_pid,
+            'gvproxy_pid': gv_pid,
+            'gvproxy_config': str(gv_cfg),
+        })
+
+        alive = {helper_pid, gv_pid}
+        sent_signals = []
+
+        def fake_kill(pid, sig):
+            if pid not in alive:
+                err = ProcessLookupError()
+                err.errno = 3
+                raise err
+            if sig == 0:
+                return
+            sent_signals.append((pid, sig))
+            if pid == helper_pid and sig == signal.SIGTERM:
+                alive.discard(helper_pid)
+            if pid == gv_pid and sig == signal.SIGTERM:
+                alive.discard(gv_pid)
+
+        def fake_args(pid):
+            if pid == helper_pid:
+                return ['/bin/GoldDebianVM', '--disk', expected_disk]
+            if pid == gv_pid:
+                return ['/bin/gvproxy', '--config', str(gv_cfg)]
+            return []
+
+        with patch.object(debian_engine.os, 'kill', side_effect=fake_kill), \
+                patch.object(debian_engine.process_identity, 'arguments', side_effect=fake_args), \
+                patch.object(debian_engine.os, 'getpgid', return_value=launcher_pid), \
+                patch.object(debian_engine.time, 'sleep', return_value=None):
+            # 1. Detected as orphaned (NOT unknown, NOT stopped)
+            st = ctrl.state()['vms'][0]
+            self.assertEqual(st['state'], 'orphaned')
+
+            # 2. start, delete, bind_vpn are all rejected in orphaned state
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx_s:
+                ctrl.action('orphan-vm', {'action': 'start'})
+            self.assertEqual(ctx_s.exception.code, 'orphaned_state')
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx_d:
+                ctrl.delete_vm('orphan-vm', {'confirm_name': 'orphan-vm', 'acknowledge_erase': True})
+            self.assertEqual(ctx_d.exception.code, 'wrong_state')
+            ticket = self._issue_vpn_ticket()
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx_b:
+                ctrl.bind_vpn('orphan-vm', {'vpn_configuration_id': ticket})
+            self.assertEqual(ctx_b.exception.code, 'wrong_state')
+
+            # 3. Unrelated gvproxy (--config mismatch) is NOT matched by _gvproxy_alive
+            with patch.object(debian_engine.process_identity, 'arguments', side_effect=lambda p: ['/bin/gvproxy', '--config', '/other/podman/gv.yaml'] if p == gv_pid else fake_args(p)):
+                self.assertIsNone(ctrl._gvproxy_alive(vm_id, {'gvproxy_pid': gv_pid, 'gvproxy_config': str(gv_cfg)}))
+                self.assertIsNone(ctrl._gvproxy_alive(vm_id, {'gvproxy_pid': gv_pid}))
+
+            # 4. Mismatched PGID blocks recover without sending signals
+            with patch.object(debian_engine.os, 'getpgid', return_value=launcher_pid + 999):
+                with self.assertRaises(debian_engine.DebianControllerError) as ctx_pg:
+                    ctrl.action('orphan-vm', {'action': 'recover'})
+                self.assertEqual(ctx_pg.exception.code, 'wrong_state')
+                self.assertEqual(sent_signals, [])
+
+            # 5. Valid recover sends SIGUSR2 -> SIGTERM to helper, SIGTERM to verified gvproxy, cleans run dir
+            res = ctrl.action('orphan-vm', {'action': 'recover'})
+            self.assertTrue(res['ok'])
+            self.assertEqual(sent_signals, [
+                (helper_pid, signal.SIGUSR2),
+                (helper_pid, signal.SIGTERM),
+                (gv_pid, signal.SIGTERM),
+            ])
+            self.assertFalse(run_dir.exists())
+            self.assertTrue(other_run.exists())
+            self.assertEqual(ctrl.state()['vms'][0]['state'], 'stopped')
+
+    def test_m1_per_vm_corrupt_file_isolation_and_debian_call_mapping(self):
+        # M-1 guard: corrupt shares.json on one VM degrades only that VM to unknown + last_error without 500.
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+        vm_bad = ctrl.create_vm({'name': 'bad-vm', 'cpus': 2, 'memory_gib': 4})['vm']
+        ctrl.create_vm({'name': 'good-vm', 'cpus': 2, 'memory_gib': 4})
+
+        bad_shares = dreg.vm_dir(self.state_dir, vm_bad['vm_id']) / 'shares.json'
+        bad_shares.write_text('{corrupt-json', encoding='utf-8')
+        os.chmod(bad_shares, 0o600)
+
+        st = ctrl.state()
+        self.assertTrue(st['ok'])
+        by_name = {v['name']: v for v in st['vms']}
+        self.assertEqual(by_name['bad-vm']['state'], 'unknown')
+        self.assertTrue(by_name['bad-vm']['last_error'])
+        self.assertEqual(by_name['good-vm']['state'], 'stopped')
+
+        # Verify manager._debian_call maps DebianRegistryError & DebianArtifactError into AppError.
+        mgr = object.__new__(manager.Controller)
+        with self.assertRaises(manager.AppError) as e1:
+            mgr._debian_call(lambda: (_ for _ in ()).throw(dreg.DebianRegistryError('reg_code', 'reg msg', 409)))
+        self.assertEqual((e1.exception.code, e1.exception.status), ('reg_code', 409))
+        with self.assertRaises(manager.AppError) as e2:
+            mgr._debian_call(lambda: (_ for _ in ()).throw(artifacts.DebianArtifactError('art_code', 'art msg')))
+        self.assertEqual((e2.exception.code, e2.exception.status), ('art_code', 409))
+
+    def test_m9_gvproxy_locate_cache_and_full_verify_bypass(self):
+        # M-9 guard: locate_gvproxy(full_verify=False) caches hash by stat tuple; full_verify=True always bypasses cache.
+        artifacts._GVPROXY_VERIFY_CACHE.clear()
+        bin_dir = artifacts.debian_root(self.state_dir) / 'bin'
+        bin_dir.mkdir(mode=0o700, parents=True)
+        fake_gv = bin_dir / 'gvproxy'
+        fake_gv.write_bytes(b'gvproxy-test-bytes')
+        fake_gv.chmod(0o700)
+        digest = artifacts.sha256_file(fake_gv)
+
+        with patch.object(artifacts.host_tools, 'GVPROXY_SIZE', len(b'gvproxy-test-bytes')), \
+                patch.object(artifacts.host_tools, 'GVPROXY_SHA256', digest), \
+                patch.object(artifacts, 'sha256_file', wraps=artifacts.sha256_file) as sha_spy, \
+                patch.object(artifacts.host_tools, 'verify_gvproxy', return_value=None) as verify_mock:
+            first = artifacts.locate_gvproxy(self.state_dir, full_verify=False)
+            second = artifacts.locate_gvproxy(self.state_dir, full_verify=False)
+            self.assertEqual(first, fake_gv)
+            self.assertEqual(second, fake_gv)
+            self.assertEqual(sha_spy.call_count, 1)
+            verify_mock.assert_not_called()
+
+            # full_verify=True MUST bypass cache and invoke host_tools.verify_gvproxy every time.
+            third = artifacts.locate_gvproxy(self.state_dir, full_verify=True)
+            self.assertEqual(third, fake_gv)
+            verify_mock.assert_called_once_with(fake_gv)
+
+            # Mutating file mtime invalidates cache and re-hashes.
+            st = fake_gv.stat()
+            os.utime(fake_gv, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            fourth = artifacts.locate_gvproxy(self.state_dir, full_verify=False)
+            self.assertEqual(fourth, fake_gv)
+            self.assertEqual(sha_spy.call_count, 2)
+
+    def test_m10_golden_operations_mutex_and_reject_internal_import(self):
+        # M-10 + NEW-L-7 guard: operations['__golden__'] blocks concurrent golden build/prepare; import rejects debian_root paths.
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT)
+        ctrl.operations['__golden__'] = {'action': 'prepare-import', 'started_at': '2026-12-04T00:00:00+00:00'}
+        try:
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx1:
+                ctrl.start_golden_build({'disk_gib': 16})
+            self.assertEqual(ctx1.exception.code, 'busy')
+            with self.assertRaises(debian_engine.DebianControllerError) as ctx2:
+                ctrl.prepare_golden({'mode': 'ensure-tools'})
+            self.assertEqual(ctx2.exception.code, 'busy')
+        finally:
+            ctrl.operations.pop('__golden__', None)
+
+        # Reject importing files located inside debian_root(state_dir).
+        inner = artifacts.debian_root(self.state_dir) / 'tmp'
+        inner.mkdir(mode=0o700, parents=True)
+        in_disk = inner / 'disk.raw'
+        in_disk.write_bytes(b'\x00' * 1024)
+        in_disk.chmod(0o600)
+        with self.assertRaises(debian_engine.DebianControllerError) as ctx3:
+            ctrl.prepare_golden({'mode': 'import', 'disk_path': str(in_disk), 'efi_path': str(self.src_efi)})
+        self.assertEqual(ctx3.exception.code, 'invalid_import_source')
+
+    def test_bind_vpn_requires_normalization_ack_and_emits_outside_lock(self):
+        # bind_vpn normalization ack guard + M-12 guard (_emit called after releasing ctrl.lock).
+        artifacts.import_golden_template(self.state_dir, self.src_disk, self.src_efi)
+        lock_held_during_emit = []
+
+        ctrl = None
+
+        def check_emit(vm, action, msg, level='info'):
+            # Try acquiring ctrl.lock from a second thread to prove ctrl.lock is NOT held during _emit!
+            acquired = []
+
+            def probe():
+                got = ctrl.lock.acquire(blocking=False)
+                if got:
+                    ctrl.lock.release()
+                acquired.append(got)
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join(timeout=2)
+            lock_held_during_emit.append(not (acquired and acquired[0]))
+
+        ctrl = debian_engine.DebianController(self.state_dir, ROOT, event_cb=check_emit)
+        ctrl.create_vm({'name': 'norm-vm', 'cpus': 2, 'memory_gib': 4})
+
+        # Ticket with custom rules triggers normalization_required=True.
+        yaml_text = (
+            'proxies:\n'
+            '  - name: n1\n'
+            '    type: ss\n'
+            '    server: 8.8.8.8\n'
+            '    port: 443\n'
+            '    cipher: aes-256-gcm\n'
+            '    password: test-only-password\n'
+            'rules:\n'
+            '  - DIRECT\n'
+        )
+        stored = vpn_store.store_submission(
+            self.state_dir,
+            {'input_mode': 'yaml', 'yaml_text': yaml_text},
+            allow_resolve=False,
+        )
+        self.assertTrue(stored['summary']['normalization_required'])
+        ticket = stored['configuration_id']
+
+        with self.assertRaises(debian_engine.DebianControllerError) as ctx:
+            ctrl.bind_vpn('norm-vm', {'vpn_configuration_id': ticket})
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ('normalization_ack_required', 409))
+
+        res = ctrl.bind_vpn('norm-vm', {'vpn_configuration_id': ticket, 'acknowledge_normalization': True})
+        self.assertTrue(res['ok'])
+        self.assertTrue(lock_held_during_emit)
+        self.assertFalse(any(lock_held_during_emit))
 
 
 if __name__ == '__main__':

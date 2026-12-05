@@ -43,6 +43,12 @@
     try { sessionStorage.setItem(TOKEN_KEY, token); } catch (_) { /* Private browser settings. */ }
     history.replaceState(null, '', location.pathname + location.search);
   }
+  window.__goldGetToken = () => token;
+  window.addEventListener('gold-auth-error', () => {
+    connected = false;
+    lastError = '访问被拒绝，请检查访问令牌，并从本机启动器重新打开页面。';
+    renderConnection();
+  });
 
   function el(tag, className, text) {
     const item = document.createElement(tag);
@@ -85,7 +91,7 @@
     svg.setAttribute('stroke-linecap', 'round');
     svg.setAttribute('stroke-linejoin', 'round');
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    path.setAttribute('d', paths[icon]);
+    path.setAttribute('d', Object.hasOwn(paths, icon) ? paths[icon] : '');
     svg.append(path);
     item.append(svg, el('span', 'action-label', label));
     return item;
@@ -100,7 +106,7 @@
   function activeShares(vm) { return Array.isArray(vm?.active_shares) ? vm.active_shares : []; }
   function vmBusy(vm) { return Boolean(vm?.busy || busyVMs.has(vm?.id)); }
   function locked(vm) { return !connected || vmBusy(vm) || buildActive(); }
-  function stateLabel(vm) { return vmBusy(vm) ? '操作中' : STATE_LABELS[vm.state] || '未知状态'; }
+  function stateLabel(vm) { return vmBusy(vm) ? '操作中' : Object.hasOwn(STATE_LABELS, vm.state) ? STATE_LABELS[vm.state] : '未知状态'; }
   function configKey(shares) {
     return JSON.stringify(shares.map((s) => ({ id: s.id || null, name: s.name, path: s.path, read_only: Boolean(s.read_only), enabled: Boolean(s.enabled) })));
   }
@@ -212,7 +218,7 @@
     const head = el('div', 'machine-head');
     head.append(el('h2', '', vm.name || vm.id), el('span', `chip ${vm.state}`, stateLabel(vm)));
     panel.append(head);
-    if (vmBusy(vm)) panel.append(el('div', 'machine-subtitle', `正在处理${ACTION_LABELS[vm.operation?.action || vm.operation] || '操作'}…`));
+    if (vmBusy(vm)) { const opAction = vm.operation?.action || vm.operation; panel.append(el('div', 'machine-subtitle', `正在处理${Object.hasOwn(ACTION_LABELS, opAction) ? ACTION_LABELS[opAction] : '操作'}…`)); }
     else if (vm.setup_required) panel.append(el('span', 'setup-state', '待完成设置'));
     const resources = el('div', 'machine-resources');
     const capacity = Number.isSafeInteger(vm.disk_capacity_bytes) && vm.disk_capacity_bytes > 0
@@ -344,7 +350,7 @@
       const item = el('div', 'activity-item');
       const message = el('div', 'activity-message');
       if (event.vm) message.append(el('span', 'activity-vm', event.vm));
-      message.append(el('span', '', event.message || ACTION_LABELS[event.action] || '状态更新'));
+      message.append(el('span', '', event.message || (Object.hasOwn(ACTION_LABELS, event.action) ? ACTION_LABELS[event.action] : '状态更新')));
       const when = new Date(event.time);
       const time = el('time', 'activity-time', Number.isNaN(when.getTime()) ? '时间未知' : when.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }));
       if (!Number.isNaN(when.getTime())) time.dateTime = when.toISOString();
@@ -542,12 +548,13 @@
     const dangerous = backend || firstSetup || action === 'force-stop' || action === 'discard-state' || action === 'recovery-start';
     // One click in the dialog confirms; the request still names this exact VM.
     confirmContext = { type: 'action', id, action, dangerous, backend, firstSetup };
-    $('confirm-title').textContent = `${ACTION_LABELS[action]} ${id}？`;
+    const actionLabel = Object.hasOwn(ACTION_LABELS, action) ? ACTION_LABELS[action] : action;
+    $('confirm-title').textContent = `${actionLabel} ${id}？`;
     const installersNote = vm.preinstalled?.installers_share === true
       ? '客机 Finder 的「My Shared Files」里会出现只读文件夹 gold-installers，装着 4 个应用、剪贴板共享的安装脚本、节点配置和说明：用 Finder 把应用拖进「应用程序」，双击安装剪贴板共享（之后宿主和客机可互相复制粘贴文字），在 Clash Verge 导入节点并打开虚拟网卡模式，确认已经连上节点后关机，再点「标记首次设置完成」。之后每次启动都走受保护启动，这个文件夹也不再出现。'
       : '进入桌面后，Clash Verge 会自动导入节点；按提示授权它的服务，确认已经连上节点后，再点「标记首次设置完成」。之后每次启动都走受保护启动。';
     $('confirm-description').textContent = firstSetup ? '首次设置使用普通网络：这次启动不经过网络过滤，客机直接使用本机网络，Apple 等服务会看到本机的真实 IP；这样设置助理才能连上 Apple。不运行网络后端，也不需要后端授权。' + installersNote : action === 'finish-first-setup' ? '请先在客机里确认 Clash Verge 已连上节点。标记后，之后每次启动都走受保护启动：客机只能连到你的 VPN 节点，Clash 没连上时客机没有网络。此标记不能撤销；如果 VM 正在运行，这次运行仍是普通网络，关机后生效。' : backend ? '网络后端 gvproxy 取自 Podman 官方安装包（Red Hat 签名、经 Apple 公证、固定 SHA-256），不安装 Podman。点击「同意尝试受保护启动」，即允许仅为本机这份私有副本设置所有者执行位，并请求 macOS 正常执行。较早预装的 VM 会先换用这份签名版后端并更新受保护启动文件，首次可能需要下载约 77 MB；磁盘和网络过滤规则不变。不会清除隔离属性或关闭系统保护；如被 macOS 拒绝则不启动，也不改用普通网络。首次系统设置、账号及服务授权仍需亲自完成。' : action === 'recovery-start' ? '仅为找回这台虚拟机遗忘的本地登录密码而进入 macOS 恢复模式。保留现有磁盘、数据与 VM 身份，不创建新身份，不抹除、不重建，也不清除钥匙串。本次恢复启动挂载的宿主共享目录为零。你需要亲自在虚拟机窗口内完成恢复，可能需要 FileVault 恢复密钥或 Apple Account。不要向模型提供任何密码、恢复密钥或账号凭据。此操作仅启动恢复模式，不保证能重设密码。' : action === 'shutdown' ? '向客机发送正常关机请求，不会强制终止进程。客机可能弹出确认窗口，请在虚拟机内完成确认；发送请求不等于已关机。' : action === 'force-stop' ? '将立即终止虚拟机，未保存的工作可能永久丢失。请优先使用正常关机。此操作不会删除虚拟机或主机共享目录。' : '将丢弃保存的运行状态，暂停时未保存的工作可能永久丢失。此操作不会删除虚拟机磁盘或主机共享目录；随后需重新启动。';
-    $('confirm-submit').textContent = firstSetup ? '用普通网络启动首次设置' : backend ? '同意尝试受保护启动' : ACTION_LABELS[action];
+    $('confirm-submit').textContent = firstSetup ? '用普通网络启动首次设置' : backend ? '同意尝试受保护启动' : actionLabel;
     $('confirm-submit').className = dangerous ? 'button button-danger' : 'button button-primary';
     $('confirm-submit').disabled = false;
     $('confirm-error').hidden = true;
@@ -767,7 +774,7 @@
       if (key === 'country') select.addEventListener('change', () => {
         const recommendations = { US: 'America/Los_Angeles', GB: 'Europe/London', JP: 'Asia/Tokyo', SG: 'Asia/Singapore', DE: 'Europe/Berlin', CA: 'America/Toronto', AU: 'Australia/Sydney', FR: 'Europe/Paris', NL: 'Europe/Amsterdam', HK: 'Asia/Hong_Kong' };
         const timezone = $(`${prefix}-timezone`);
-        if (recommendations[select.value]) timezone.value = recommendations[select.value];
+        if (Object.hasOwn(recommendations, select.value)) timezone.value = recommendations[select.value];
       });
       field.append(caption, select); box.append(field);
     };
@@ -832,9 +839,14 @@
 
   function buildActive() {
     const job = state?.build_job;
-    return Boolean((typeof preinstallBusy !== 'undefined' && preinstallBusy) || job?.recovery_required || job?.offline_preinstall?.active || job?.vpn_configuration?.active
-      || (job?.mode === 'preinstall' && !job.published && ['awaiting_offline_preinstall', 'awaiting_first_desktop_acceptance'].includes(job.phase)))
-      || ['queued', 'preflight', 'downloading', 'inspecting', 'acquiring', 'installing', 'awaiting_vpn_configuration', 'vpn_resume_queued', 'resuming_vpn', 'preparing_runtime', 'publishing', 'provisioning', 'committing', 'deleting'].includes(job?.phase);
+    if (typeof preinstallBusy !== 'undefined' && preinstallBusy) return true;
+    if (!job) return false;
+    if (typeof job.active === 'boolean') {
+      return Boolean(job.active || job.recovery_required || job.offline_preinstall?.active || job.vpn_configuration?.active);
+    }
+    return Boolean(job.recovery_required || job.offline_preinstall?.active || job.vpn_configuration?.active
+      || (job.mode === 'preinstall' && !job.published && ['awaiting_offline_preinstall', 'awaiting_first_desktop_acceptance'].includes(job.phase))
+      || ['queued', 'preflight', 'downloading', 'inspecting', 'acquiring', 'installing', 'preinstalling', 'configuring_vpn', 'awaiting_system_authorization', 'verifying', 'awaiting_vpn_configuration', 'vpn_resume_queued', 'resuming_vpn', 'preparing_runtime', 'publishing', 'provisioning', 'committing', 'deleting'].includes(job.phase));
   }
 
   function waitingVpnJob() {
@@ -867,17 +879,18 @@
     labels.awaiting_first_desktop_acceptance = '未启动 · 待首次设置';
     labels.deleted = '已删除';
     labels.deleting = '正在删除';
-    Object.assign(labels, { acquiring: '获取经审核原始材料',
+    Object.assign(labels, { acquiring: '获取经审核原始材料', preinstalling: '预装应用', configuring_vpn: '配置客机 VPN',
+      awaiting_system_authorization: '等待系统授权', verifying: '核验安装结果',
       awaiting_vpn_configuration: '系统已恢复 · 等待配置 VPN', vpn_resume_queued: '继续配置 VPN 已排队', resuming_vpn: '继续配置 VPN',
       preparing_runtime: '准备首次设置文件夹与受保护启动', publishing: '发布新 VM · 不自动启动' });
+    const own = (map, key) => typeof key === 'string' && Object.hasOwn(map, key);
     const materialFailure = job.mode === 'preinstall' && job.phase === 'failed' && job.failed_phase === 'acquiring' && job.system_restored === false;
     let message = job.message || '';
     if (materialFailure) {
       labels.failed = '材料准备失败';
       message = (['unsafe-tar-path', 'invalid-tart-license-member'].includes(job.failure_code) ? 'Tart 安装包的路径未通过检查。' : '原始材料下载或校验未完成。') + '尚未创建虚拟磁盘。已保留下载，不自动重试。';
     }
-    region.append(el('strong', '', `${job.mode === 'preinstall' ? '一键预装' : job.mode === 'offline_validate' ? '仅安装 VM' : job.mode === 'delete' ? '删除' : job.mode === 'rebuild' ? '重建' : '新建'} ${job.name || ''} · ${labels[job.phase] || job.phase}`), el('span', '', message));
-    const own = (map, key) => typeof key === 'string' && Object.prototype.hasOwnProperty.call(map, key);
+    region.append(el('strong', '', `${job.mode === 'preinstall' ? '一键预装' : job.mode === 'offline_validate' ? '仅安装 VM' : job.mode === 'delete' ? '删除' : job.mode === 'rebuild' ? '重建' : '新建'} ${job.name || ''} · ${own(labels, job.phase) ? labels[job.phase] : job.phase}`), el('span', '', message));
     if (materialFailure) {
       // Fixed product keys and cause codes only; the backend never forwards network text.
       const products = { ccbaga: 'CCBaga', clashVergeRev: 'Clash Verge', claudeDesktop: 'Claude Desktop' };
@@ -923,7 +936,7 @@
         'internal-error': '内部检查出现意外错误；已保留现场。',
       };
       const stepKey = job.failed_step || job.failed_phase;
-      const stepLabel = job.failed_step ? '' : labels[job.failed_phase] || '';
+      const stepLabel = job.failed_step ? '' : (own(labels, job.failed_phase) ? labels[job.failed_phase] : '');
       region.append(el('span', 'build-job-failure', `失败步骤：${stepKey ? (stepLabel ? `${stepLabel}（${stepKey}）` : stepKey) : '未记录'}`));
       const reasonCode = job.failure_reason || job.failure_code || '';
       region.append(el('span', 'build-job-failure', `原因：${own(reasons, reasonCode) ? reasons[reasonCode] : '未归类，请按下方代码排查；不会自动重试。'}`));
@@ -1032,7 +1045,7 @@
     pane.hidden = false;
     const labels = { starting: '准备中', waiting: '等待 VM 前台', running: '前端自动化中', finished: '已停止', stopped: '结果' };
     const messages = { screen_recording_permission_required: '管理器当前进程的屏幕录制权限未生效，请按原生自检提示授权并重开 App。', accessibility_permission_required: '管理器当前进程的辅助功能权限未生效。', both_permissions_required: '管理器当前进程的两项权限均未生效；未打开密码框，也未操作客机。', native_secure_form_opened: '本机安全输入框已打开。只在原生框输入，不把账号密码发给模型。', desktop_ready_requires_profile_apply: '已到桌面，时区和最终配置仍需应用／验收，不能算全部完成。', existing_login_or_lock_screen: '检测到已有账户登录／锁屏，不会尝试密码。请使用恢复入口，或在确认后重建。', unsupported_language: '当前自动引擎仅支持英语美国，其他语言模板尚未自动验收。', checkbox_state_requires_user: '无法确认隐私开关状态，已停止，没有盲目切换。', timezone_requires_manual_selection: '系统出现单独时区页面，自动化已停止；未声称时区已配置。', bring_exact_vm_window_frontmost: '请保持这台 VM 完整位于单一屏幕且在前台，勿切换窗口或操作键鼠。' };
-    pane.replaceChildren(el('strong', '', `自动初始化 ${d.vm} · ${labels[d.phase] || d.phase}`), el('span', '', messages[d.code] || d.code));
+    pane.replaceChildren(el('strong', '', `自动初始化 ${d.vm} · ${Object.hasOwn(labels, d.phase) ? labels[d.phase] : d.phase}`), el('span', '', Object.hasOwn(messages, d.code) ? messages[d.code] : d.code));
   });
   mountGrowth();
   $('delete-form').addEventListener('input', updateDeleteForm);
@@ -1128,6 +1141,7 @@
     try { sessionStorage.setItem(TOKEN_KEY, token); } catch (_) { toast('浏览器未允许会话存储，刷新后需要重新输入令牌。', true); }
     $('token-input').value = '';
     $('token-dialog').close();
+    window.dispatchEvent(new Event('gold-token-updated'));
     await refresh(true);
   });
   document.querySelectorAll('.dialog-close').forEach((item) => item.addEventListener('click', () => item.closest('dialog').close()));

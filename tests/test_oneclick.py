@@ -32,6 +32,9 @@ import vpn_store
 
 
 GIB = 1024 ** 3
+ORIGINAL_CAPABILITIES = oneclick.capabilities
+ORIGINAL_SUBPROCESS_RUN = subprocess.run
+ORIGINAL_POPEN = subprocess.Popen
 NAME = 'Fresh fixture'
 SECRET = 'inert-explicit-user-password-do-not-log'
 UNSELECTED = 'inert-unselected-password-do-not-use'
@@ -315,7 +318,11 @@ class ValidationAndStartTests(Fixture):
             self.start(payload(ident))
         failed = self.job()
         self.assertEqual(failed['phase'], 'failed')
-        self.assertEqual(vpn_store.load_configuration(self.state, ident, job_id=failed['id']).bound_job, failed['id'])
+        # MAC-M-11: worker spawn failure releases the just-claimed VPN ticket.
+        with self.assertRaises(vpn_store.VPNStoreError):
+            vpn_store.load_configuration(self.state, ident, job_id=failed['id'])
+        with self.assertRaises(vpn_store.VPNStoreError):
+            vpn_store.load_configuration(self.state, ident)
         with self.assertRaises(ValueError):
             self.start(dict(payload(ident), name='Another fixture'))
         self.assertEqual(self.job(), failed)
@@ -424,7 +431,8 @@ class WorkerTests(Fixture):
         c = self.context
         self.assertEqual(command, [str(self.installer), '--create', '--directory', str(c.stage),
             '--ipsw', str(self.image), '--cpu', '2', '--memory-gib', '4', '--disk-gib', '50'])
-        self.assertEqual(kwargs['pass_fds'], (c.lock_fd,))
+        self.assertNotIn('pass_fds', kwargs)
+        self.assertIs(kwargs.get('close_fds'), True)
         self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
         self.assertEqual(kwargs['stdout'], subprocess.PIPE)
         self.assertEqual(Path(kwargs['stderr'].name), c.jobdir / 'installer.log')
@@ -464,7 +472,10 @@ class WorkerTests(Fixture):
         return target
 
     def verify_inert_backend(self, path):
-        self.assertIn(path, (self.backend, self.context.base / 'gvproxy-darwin'))
+        is_partial = (path.parent.parent == self.context.base.parent
+                      and path.parent.name.startswith(self.context.base.name + '.partial-')
+                      and path.name == 'gvproxy-darwin')
+        self.assertTrue(path in (self.backend, self.context.base / 'gvproxy-darwin') or is_partial, path)
         data, info = preinstall_runtime._read(path, private=False, cap=1024)
         self.assertEqual(data, b'not a backend')
         return data, info
@@ -1348,7 +1359,8 @@ class BuildInstallersTests(unittest.TestCase):
         self.assertTrue(script.startswith('#!/bin/bash\n'))
         self.assertIn("EXPECTED_SHA256='%s'" % agent.executable_sha256, script)
         self.assertIn("TEAM='9M2P8L4D89'", script)
-        self.assertIn('<string>--run-vdagent</string>', script)
+        self.assertIn('/usr/bin/plutil -create xml1', script)
+        self.assertIn('--run-vdagent', script)
         self.assertIn('org.goldvm.clipboard-agent', script)
         self.assertNotIn('@', script)
         # Only the clipboard part, as the guest user: no RPC/exec, root daemon,
@@ -1451,6 +1463,220 @@ class ExclusiveRenameTests(Fixture):
         fallback.assert_not_called()
         self.assertTrue(old.is_dir())
         self.assertFalse(self.target.exists())
+
+
+class W3RegressionTests(Fixture):
+    def test_require_detached_handles_real_hdiutil_plist_types_and_inode_match(self):
+        stage = self.tart_home / '.gold-manager-staging' / ('c' * 32) / 'new-environment'
+        stage.mkdir(mode=0o700, parents=True)
+        image = stage / 'disk.img'
+        image.write_bytes(b'raw disk fixture')
+        image.chmod(0o600)
+        other = self.root / 'other.dmg'
+        other.write_bytes(b'other dmg fixture')
+        # Real hdiutil info -plist includes <data>, <date>, and <real> values.
+        clean_plist = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+            b'<plist version="1.0"><dict><key>images</key><array><dict>'
+            b'<key>image-path</key><string>' + str(other).encode('utf-8') + b'</string>'
+            b'<key>image-alias</key><data>AAAA</data>'
+            b'<key>attached-at</key><date>2026-11-20T00:00:00Z</date>'
+            b'<key>ratio</key><real>1.5</real>'
+            b'</dict></array></dict></plist>'
+        )
+        self.run.side_effect = None
+        self.run.return_value = SimpleNamespace(returncode=0, stdout=clean_plist, stderr=b'')
+        oneclick._require_detached(image)
+        # Hardlink/alias pointing to the same inode must still be caught as attached.
+        alias = self.root / 'alias-disk.img'
+        os.link(str(image), str(alias))
+        attached_plist = clean_plist.replace(str(other).encode('utf-8'), str(alias).encode('utf-8'))
+        self.run.return_value = SimpleNamespace(returncode=0, stdout=attached_plist, stderr=b'')
+        with self.assertRaisesRegex(oneclick.OneClickError, 'publication-disk-still-attached'):
+            oneclick._require_detached(image)
+        os.unlink(str(alias))
+        # Output larger than 4 MiB must fail closed.
+        self.run.return_value = SimpleNamespace(returncode=0, stdout=b'x' * (4 * oneclick.MIB + 1), stderr=b'')
+        with self.assertRaisesRegex(oneclick.OneClickError, 'disk-detach-could-not-be-confirmed'):
+            oneclick._require_detached(image)
+
+    def test_capabilities_uses_portable_helpers_and_skips_source_prerequisites(self):
+        import host_tools
+        import preinstall_materials
+        fake_here = self.root / 'packaged-app'
+        fake_here.mkdir(mode=0o700)
+        for name in ('vpn_store.py', 'preinstall_runtime.py', 'preinstall_materials.py',
+                     'CleanVMInstaller', host_tools.HELPERS_PORTABLE_RECEIPT):
+            (fake_here / name).write_bytes(b'fixture')
+        with mock.patch.object(oneclick, 'HERE', fake_here), \
+                mock.patch.object(preinstall_materials, 'capability_report',
+                                  return_value={'ready': True, 'supported_tuples': [['Darwin', 'arm64', '26.6.2', 'macos-26.6.2']]}), \
+                mock.patch.object(host_tools, '_verify_portable_helpers', return_value=(fake_here / 'CleanVMInstaller',)) as verify, \
+                mock.patch.object(host_tools, 'source_prerequisites', side_effect=AssertionError('must skip xcode-select/xcrun')):
+            report = ORIGINAL_CAPABILITIES()
+        self.assertTrue(report['ready'])
+        self.assertEqual(report['source_prerequisites']['status'], 'packaged-portable-helpers')
+        verify.assert_called_once_with(fake_here, 'runtime')
+        # Tampered/invalid portable helper receipt must fail closed, never fallback.
+        with mock.patch.object(oneclick, 'HERE', fake_here), \
+                mock.patch.object(preinstall_materials, 'capability_report',
+                                  return_value={'ready': True, 'supported_tuples': []}), \
+                mock.patch.object(host_tools, '_verify_portable_helpers', side_effect=host_tools.HostToolError('invalid-portable-helper-receipt')), \
+                mock.patch.object(host_tools, 'source_prerequisites', side_effect=AssertionError('no fallback')):
+            bad = ORIGINAL_CAPABILITIES()
+        self.assertFalse(bad['ready'])
+
+    def test_start_rejects_debian_registry_name_collision_and_new_identity_skips_symlinks(self):
+        ident = self.submission()
+        registry.write_private(self.state / 'debian-registry.json', {
+            'version': 1, 'vms': {NAME.upper(): {'vm_id': 'a' * 32, 'mac': '52:54:00:01:02:03', 'vnc_port': 5910, 'engine': 'debian-vz'}}})
+        with self.assertRaisesRegex(oneclick.OneClickError, 'fresh-name-required'):
+            self.start(payload(ident))
+        # _new_identity skips symlinks in ~/.tart/vms.
+        stage = self.root / 'stage-ident'
+        stage.mkdir(mode=0o700)
+        registry.write_private(stage / 'config.json', {'ecid': 'unique-ecid', 'macAddress': '02:11:22:33:44:55'})
+        outside = self.root / 'outside-dir'
+        outside.mkdir(mode=0o700)
+        (outside / 'config.json').write_text('not-valid-json')
+        (self.vms / 'symlink-entry').symlink_to(outside, target_is_directory=True)
+        cfg = oneclick._new_identity(stage, self.vms)
+        self.assertEqual(cfg['ecid'], 'unique-ecid')
+
+    def test_resume_popen_failure_releases_vpn_ticket(self):
+        jid = 'd' * 32
+        jobdir = self.state / 'build-jobs' / jid
+        registry.private_dir(jobdir)
+        stage = self.tart_home / '.gold-manager-staging' / jid / 'new-environment'
+        stage.mkdir(mode=0o700, parents=True)
+        for name in oneclick.STAGE_FILES:
+            registry.write_private(stage / name, {'fixture': True})
+        stamps = {name: list(oneclick._stamp(stage / name)) for name in oneclick.STAGE_FILES}
+        req = dict(payload(None, defer_vpn=True), mode=oneclick.MODE, source_vm=None, source_identity=None, id=jid)
+        req.pop('vpn_configuration_id', None)
+        req.pop('acknowledge_network_policy', None)
+        req.pop('acknowledge_normalization', None)
+        registry.write_private(jobdir / 'request.json', req)
+        registry.write_private(jobdir / 'vpn-wait.json', {
+            'schema': 1, 'id': jid, 'request': req, 'stage_stamps': stamps, 'materials': {}})
+        current = {'id': jid, 'mode': oneclick.MODE, 'name': NAME, 'source_vm': None,
+                   'phase': oneclick.PAUSE_PHASE, 'pid': None, 'progress': 1,
+                   'stage_path': str(stage), 'system_restored': True,
+                   'published': False, 'guest_started': False, 'desktop_verified': False,
+                   'host_credentials_copied': False, 'credentials_copied': False,
+                   'vpn_configuration_staged': False, 'vpn_connected': False,
+                   'user_vpn_configuration_supplied': False}
+        registry.write_private(self.state / 'build-current.json', current)
+        registry.write_private(jobdir / 'status.json', current)
+        (self.state / 'build.lock').touch(mode=0o600)
+        ticket = self.submission()
+        self.spawn.side_effect = OSError('spawn-failed')
+        with self.assertRaisesRegex(oneclick.OneClickError, 'vpn-worker-start-failed'):
+            oneclick.resume({'job_id': jid, 'vpn_configuration_id': ticket,
+                             'acknowledge_network_policy': True, 'acknowledge_normalization': True},
+                            state_dir=self.state, tart_home=self.tart_home)
+        with self.assertRaises(vpn_store.VPNStoreError):
+            vpn_store.load_configuration(self.state, ticket, job_id=jid)
+
+    def test_archive_failed_cleans_jobdir_installers_clash_profile(self):
+        jid = 'e' * 32
+        jobdir = self.state / 'build-jobs' / jid
+        registry.private_dir(jobdir)
+        inst = jobdir / 'installers'
+        inst.mkdir(mode=0o755)
+        profile = inst / oneclick.INSTALLERS_PROFILE
+        profile.write_text('{"proxies": []}\n', encoding='utf-8')
+        profile.chmod(0o644)
+        failed = {'id': jid, 'mode': oneclick.MODE, 'name': NAME, 'source_vm': None,
+                  'phase': 'failed', 'pid': None, 'progress': None, 'published': False,
+                  'recovery_required': True, 'failed_phase': 'preparing_runtime'}
+        registry.write_private(self.state / 'build-current.json', failed)
+        registry.write_private(jobdir / 'status.json', failed)
+        (self.state / 'build.lock').touch(mode=0o600)
+        res = oneclick.archive_failed({'job_id': jid, 'confirm_name': NAME},
+                                      state_dir=self.state, tart_home=self.tart_home)
+        self.assertTrue(res['ok'])
+        self.assertFalse(profile.exists())
+
+    def test_restore_terminates_and_kills_child_on_exception_and_writes_stage_path_first(self):
+        jid = 'f' * 32
+        jobdir = self.state / 'build-jobs' / jid
+        registry.private_dir(jobdir)
+        ipsw = self.root / 'restore.ipsw'
+        ipsw.write_bytes(b'fixture ipsw')
+        ipsw.chmod(0o600)
+        st = ipsw.stat()
+        c = oneclick.Context(self.state, self.tart_home, jid, 0)
+        svc = oneclick.NativeServices(c)
+        svc.installer = self.root / 'CleanVMInstaller'
+        svc.ipsw = SimpleNamespace(artifact_path=ipsw, device=st.st_dev, inode=st.st_ino,
+                                   size_bytes=st.st_size, mtime_ns=st.st_mtime_ns,
+                                   digest_verified=True, quarantine_ensured=True)
+        from host_artifacts import SPECS
+        ver, bld = SPECS['ipsw'].version.split('/')
+        inspect_out = json.dumps({'schemaVersion': 1, 'event': 'inspect', 'supported': True,
+                                  'macOSVersion': ver, 'buildVersion': bld,
+                                  'minimumCPUCount': 2, 'minimumMemorySize': 4 * GIB})
+        self.run.side_effect = None
+        self.run.return_value = SimpleNamespace(returncode=0, stdout=inspect_out, stderr='')
+        stage_exists_at_update = []
+        def update(phase, message, progress=None, **fields):
+            if fields.get('stage_path'):
+                stage_exists_at_update.append(c.stage.exists())
+                return
+            if progress is not None and progress > 0:
+                raise RuntimeError('observer-boom')
+        fake_proc = SimpleNamespace(
+            stdout=iter([json.dumps({'percent': 50}) + '\n']),
+            poll=mock.Mock(return_value=None),
+            terminate=mock.Mock(),
+            kill=mock.Mock(),
+            wait=mock.Mock(side_effect=[subprocess.TimeoutExpired('cmd', 10), 0]),
+        )
+        self.spawn.side_effect = lambda *a, **kw: fake_proc
+        with self.assertRaisesRegex(RuntimeError, 'observer-boom'):
+            svc.restore({'cpu': 2, 'memory_gib': 4, 'disk_gib': 50}, update)
+        # MAC-L-17: stage_path written to state BEFORE staging dir was created.
+        self.assertEqual(stage_exists_at_update, [False])
+        # MAC-H-02: terminate -> TimeoutExpired -> kill -> wait in finally.
+        fake_proc.terminate.assert_called_once()
+        fake_proc.kill.assert_called_once()
+        self.assertEqual(fake_proc.wait.call_count, 2)
+
+    @unittest.skipUnless(os.path.isfile('/usr/bin/plutil'), 'macOS plutil required')
+    def test_clipboard_script_plutil_handles_xml_special_chars_in_home(self):
+        script = oneclick.clipboard_script('a' * 64)
+        self.assertIn('/usr/bin/plutil -create xml1', script)
+        self.assertNotIn('cat > "$PLIST.tmp"', script)
+        # Execute just the plutil snippet with '&' and '<' in DEST/LOG_DIR.
+        import plistlib
+        plist_path = self.root / 'special.plist'
+        dest = '/Users/a&b<c>/Library/Application Support/GoldClipboard/tart-guest-agent'
+        log_dir = '/Users/a&b<c>/Library/Logs/GoldClipboard'
+        snippet = '\n'.join([
+            'set -e',
+            f'PLIST={json.dumps(str(plist_path))}',
+            'LABEL="org.goldvm.clipboard-agent"',
+            f'DEST={json.dumps(dest)}',
+            f'LOG_DIR={json.dumps(log_dir)}',
+            '/usr/bin/plutil -create xml1 "$PLIST"',
+            '/usr/bin/plutil -insert Label -string "$LABEL" "$PLIST"',
+            '/usr/bin/plutil -insert ProgramArguments -array "$PLIST"',
+            '/usr/bin/plutil -insert ProgramArguments.0 -string "$DEST" "$PLIST"',
+            '/usr/bin/plutil -insert ProgramArguments.1 -string "--run-vdagent" "$PLIST"',
+            '/usr/bin/plutil -insert RunAtLoad -bool true "$PLIST"',
+            '/usr/bin/plutil -insert KeepAlive -bool true "$PLIST"',
+            '/usr/bin/plutil -insert StandardOutPath -string "$LOG_DIR/agent.log" "$PLIST"',
+            '/usr/bin/plutil -insert StandardErrorPath -string "$LOG_DIR/agent.log" "$PLIST"',
+            '/usr/bin/plutil -lint -s "$PLIST"',
+        ])
+        with mock.patch.object(subprocess, 'Popen', ORIGINAL_POPEN):
+            res = ORIGINAL_SUBPROCESS_RUN(['/bin/bash', '-c', snippet], capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        parsed = plistlib.loads(plist_path.read_bytes())
+        self.assertEqual(parsed['ProgramArguments'], [dest, '--run-vdagent'])
+        self.assertEqual(parsed['StandardOutPath'], log_dir + '/agent.log')
 
 
 if __name__ == '__main__':
