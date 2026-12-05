@@ -362,7 +362,7 @@ def ensure_debian_gvproxy(
     allow_download: bool = False,
     proxy_port: int | None = None,
     cancel_check=None,
-    deadline_seconds: float = 1800.0,
+    deadline_seconds: int = 1800,
 ) -> Path:
     """Ensure a Red Hat verified, owner-executable gvproxy copy exists in debian/bin/gvproxy."""
     state_dir = Path(state_dir)
@@ -382,6 +382,8 @@ def ensure_debian_gvproxy(
             raise DebianArtifactError('gvproxy_missing', '缺少经过 Red Hat 签名与公证核验的 gvproxy 后端')
         if proxy_port is not None and (type(proxy_port) is not int or not 1024 <= proxy_port <= 65535):
             raise DebianArtifactError('invalid_proxy_port', '下载代理端口必须在 1024..65535 之间')
+        if type(deadline_seconds) is not int or not 0 < deadline_seconds <= host_artifacts.MAX_DEADLINE_SECONDS:
+            raise DebianArtifactError('invalid_deadline', '下载超时上限参数无效')
         loopback_proxy = f'http://127.0.0.1:{proxy_port}' if proxy_port is not None else None
         try:
             package = host_artifacts.acquire(

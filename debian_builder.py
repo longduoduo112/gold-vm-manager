@@ -559,7 +559,7 @@ echo "OK" > /mnt/gvm-out/BUILD_OK
 sync
 trap - EXIT
 set +e
-systemctl --no-block poweroff 2>/dev/null || true
+timeout 10 systemctl --no-block poweroff 2>/dev/null || true
 sleep 5
 sync
 echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true

@@ -546,7 +546,6 @@ class DebianBuilderFixesTests(unittest.TestCase):
                 allow_download=True,
                 proxy_port=7897,
                 cancel_check=cancel_fn,
-                deadline_seconds=900.0,
             )
         self.assertTrue(out.is_file())
         mock_acq.assert_called_once_with(
@@ -554,8 +553,21 @@ class DebianBuilderFixesTests(unittest.TestCase):
             self.state_dir / 'host-materials',
             loopback_proxy='http://127.0.0.1:7897',
             cancelled=cancel_fn,
-            deadline_seconds=900.0,
+            deadline_seconds=1800,
         )
+        # Verify real host_artifacts._Budget accepts the default int deadline_seconds (P0-1 regression guard).
+        passed_deadline = mock_acq.call_args.kwargs['deadline_seconds']
+        self.assertIs(type(passed_deadline), int)
+        artifacts.host_artifacts._Budget(passed_deadline, None, cancel_fn).check()
+        # Real acquire with cancel_check=True must return golden_build_cancelled, never invalid-deadline.
+        with self.assertRaises(artifacts.DebianArtifactError) as ctx:
+            artifacts.ensure_debian_gvproxy(
+                self.state_dir / 'fresh-state',
+                allow_download=True,
+                proxy_port=7897,
+                cancel_check=lambda: True,
+            )
+        self.assertEqual(ctx.exception.code, 'golden_build_cancelled')
 
     def test_ensure_mihomo_linux_honors_cancel_check(self):
         class _FakeResp:
