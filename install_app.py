@@ -90,7 +90,7 @@ def package_app(output, private_build_root):
         'CFBundleIconFile':'AppIcon',
         'LSApplicationCategoryType':'public.app-category.developer-tools',
         'CFBundleShortVersionString':'1.7.5','CFBundleExecutable':'GoldVMManager',
-        'CFBundlePackageType':'APPL','LSMinimumSystemVersion':'26.6.2',
+        'CFBundlePackageType':'APPL','LSMinimumSystemVersion':'14.0',
         'NSHighResolutionCapable':True,
         'NSAppTransportSecurity':{'NSAllowsLocalNetworking':True},
     }

@@ -347,12 +347,34 @@ class HostToolFixtures(unittest.TestCase):
             tools.verify_local_signature(path, {'com.apple.security.virtualization': True})
 
     def test_no_global_installs_or_unsupported_platform_fallback(self):
-        with mock.patch.object(tools.platform, 'system', return_value='Darwin'), \
-             mock.patch.object(tools.platform, 'machine', return_value='x86_64'), \
-             mock.patch.object(tools.platform, 'mac_ver', return_value=('26.6.2', (), '')):
-            with self.assertRaisesRegex(tools.HostToolError, 'unsupported-host-platform'):
-                tools.source_prerequisites()
+        for system, machine, version in (
+            ('Darwin', 'x86_64', '26.6.2'),
+            ('Linux', 'arm64', '26.6.2'),
+            ('Darwin', 'arm64', '13.6.9'),
+            ('Darwin', 'arm64', '13.0'),
+            ('Darwin', 'arm64', '10.15.7'),
+            ('Darwin', 'arm64', '26'),
+            ('Darwin', 'arm64', '14.0.0.1'),
+            ('Darwin', 'arm64', 'invalid'),
+        ):
+            with self.subTest(system=system, machine=machine, version=version), \
+                 mock.patch.object(tools.platform, 'system', return_value=system), \
+                 mock.patch.object(tools.platform, 'machine', return_value=machine), \
+                 mock.patch.object(tools.platform, 'mac_ver', return_value=(version, (), '')):
+                with self.assertRaisesRegex(tools.HostToolError, 'unsupported-host-platform'):
+                    tools.source_prerequisites()
         self.native.assert_not_called()
+
+    def test_source_prerequisites_accepts_apple_silicon_macos_14_and_newer(self):
+        for version in ('14.0', '14.6.1', '15.3', '26.6.2', '27.0', '27.1.2'):
+            with self.subTest(version=version), \
+                 mock.patch.object(tools.platform, 'system', return_value='Darwin'), \
+                 mock.patch.object(tools.platform, 'machine', return_value='arm64'), \
+                 mock.patch.object(tools.platform, 'mac_ver', return_value=(version, (), '')):
+                result = tools.source_prerequisites()
+                self.assertEqual(result['platform'], f'Darwin-arm64-{version}')
+                self.assertEqual(result['sdk_path'], str(self.sdk))
+                self.assertFalse(result['notarized'])
 
     def source_fixture(self):
         root = self.root / 'source 含空格'
@@ -399,6 +421,7 @@ class HostToolFixtures(unittest.TestCase):
         info = plistlib.loads((output / 'Contents' / 'Info.plist').read_bytes())
         self.assertEqual(info['CFBundleShortVersionString'], '1.7.5')
         self.assertEqual(info['CFBundleVersion'], '20')
+        self.assertEqual(info['LSMinimumSystemVersion'], '14.0')
         self.assertTrue((payload / 'vm_disk_growth.py').is_file())
         self.assertTrue(Path(result['package_receipt']).is_file())
         self.assertNotIn('evidence', str(result['package_receipt']))

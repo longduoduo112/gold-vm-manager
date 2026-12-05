@@ -4,7 +4,7 @@ This is a **local source build**, not a signed/notarized public installer. [Host
 
 ## Prerequisites — explicit, no bootstrap package installation
 
-The reviewed platform combination is **Apple Silicon / macOS 26.6.2**, with:
+The supported host platform is **Apple Silicon / macOS 14.0 or newer** (validated on **macOS 26.6.2**; macOS VM one-click preinstall requires **macOS 26.6.2 or newer**), with:
 
 - Apple Command Line Tools or an explicitly selected Apple Xcode SDK providing `xcrun`, `swiftc`, `codesign` and `lipo`;
 - `/usr/bin/python3` version **3.9 or newer**;

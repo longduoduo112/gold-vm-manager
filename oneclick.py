@@ -358,7 +358,7 @@ def capabilities():
     # Compiled app resources are checked again by resolve_helpers at use, not trusted here.
     source_or_bundle = (HERE / 'CleanVMInstaller').is_file() or (HERE / 'CleanVMInstaller.swift').is_file()
     checks = [
-        {'id': 'platform', 'ready': platform['ready'], 'message': '仅支持已审查的 Apple Silicon / macOS 26.6.2 磁盘格式'},
+        {'id': 'platform', 'ready': platform['ready'], 'message': '需要 Apple Silicon 且宿主机为 macOS 26.6.2 及以上版本（对应受审核的 26.6.2 恢复镜像）'},
         {'id': 'implementation', 'ready': complete and source_or_bundle, 'message': '系统恢复与受保护启动组件必须齐备'},
         {'id': 'prerequisites', 'ready': prerequisites_ready, 'message': '需可用的系统 Python、Ruby/Psych 与 Apple 命令行开发工具'},
         {'id': 'system-authorizations', 'ready': True, 'message': '需本人在客机里完成首次系统设置、安装应用、导入节点和服务授权'},

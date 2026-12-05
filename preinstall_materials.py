@@ -59,7 +59,9 @@ def verify_materials(materials):
 
 
 SCHEMA = 1
-SUPPORTED_SCHEMA_TUPLES = (('Darwin', 'arm64', '26.6.2', 'macos-26.6.2'),)
+MIN_MACOS_PREINSTALL_VERSION = (26, 6, 2)
+SUPPORTED_SCHEMAS = ('macos-26.6.2',)
+SUPPORTED_SCHEMA_TUPLES = (('Darwin', 'arm64', '>=26.6.2', 'macos-26.6.2'),)
 NATIVE_TOOLS = ('/usr/bin/hdiutil', '/usr/bin/ditto', '/usr/sbin/diskutil',
                 '/usr/bin/xattr', '/usr/bin/lipo', '/usr/bin/codesign', '/usr/sbin/spctl')
 _REQUIRED_INTERFACES = ('exclusive_lifecycle_lock', 'reviewed_ipsw_restore_input',
@@ -198,10 +200,20 @@ def _tool_ready(path):
         return False
 
 
+def _parse_macos_version(raw):
+    if not isinstance(raw, str) or not re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}', raw):
+        return None
+    parts = [int(part) for part in raw.split('.')]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
 def capability_report():
     """Sanitized local readiness only; never probes network, disks, apps or VMs.
 
-    Unknown OS/schema tuples fail closed, not 'all Apple Silicon macOS supported'.
+    Unknown OS/schema tuples fail closed; macOS one-click preinstall requires
+    Apple Silicon on macOS 26.6.2+ matching the reviewed restore image schema.
     Required parent interfaces are NOT assessed or acquired by this module.
     """
     def clean(value):
@@ -212,7 +224,11 @@ def capability_report():
     except Exception:
         observed = ('unknown', 'unknown', 'unknown', 'unknown')
     tools = {Path(path).name: _tool_ready(path) for path in NATIVE_TOOLS}
-    supported = observed in SUPPORTED_SCHEMA_TUPLES
+    parsed_version = _parse_macos_version(observed[2])
+    supported = (observed[0] == 'Darwin' and observed[1] == 'arm64'
+                 and parsed_version is not None
+                 and parsed_version >= MIN_MACOS_PREINSTALL_VERSION
+                 and observed[3] in SUPPORTED_SCHEMAS)
     return {'schema': SCHEMA, 'ready': supported and all(tools.values()),
             'supported_platform': supported, 'observed_tuple': list(observed),
             'supported_tuples': [list(v) for v in SUPPORTED_SCHEMA_TUPLES],

@@ -24,7 +24,7 @@
 
 ## 安装管理器（宿主 Mac）
 
-1. **先核对：**Apple Silicon、macOS **26.6.2**（当前验证版本）、Apple Command Line Tools 或 Xcode、系统 Python 3.9+ 和 Ruby/Psych。1.5.1 版新建磁盘可设 **30–1024 GiB**（整数，默认 50）。选 30 GiB、镜像和虚拟盘在同一卷时，复用镜像需 **42 GiB** 可用空间，下载或重新导入则需 **62 GiB**。30 GiB 盘后续的应用与系统更新空间较紧。旧版 1.5.0 要求最低 50 GiB、至少 82 GiB 可用空间。
+1. **先核对：**Apple Silicon、**macOS 14.0 及以上**（管理器、源码构建与 Debian 13 桌面均支持；当前在 **macOS 26.6.2** 验证；若使用 macOS 虚拟机一键预装则需 **macOS 26.6.2 及以上**，以匹配固定的 26.6.2 恢复镜像）、Apple Command Line Tools 或 Xcode、系统 Python 3.9+ 和 Ruby/Psych。1.5.1 版新建磁盘可设 **30–1024 GiB**（整数，默认 50）。选 30 GiB、镜像和虚拟盘在同一卷时，复用镜像需 **42 GiB** 可用空间，下载或重新导入则需 **62 GiB**。30 GiB 盘后续的应用与系统更新空间较紧。旧版 1.5.0 要求最低 50 GiB、至少 82 GiB 可用空间。
 2. 下载 [v1.7.5 安装包](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg)，打开 DMG，将 App 拷到“应用程序”后打开。升级时若提示本机服务未就绪，请在现有任务结束后重新启动 Mac，再打开新版。
 3. 此版使用本地临时签名，未经 Apple 公证。如需从源码安装，请参阅[源码安装指南](SOURCE_INSTALL.md)。
 

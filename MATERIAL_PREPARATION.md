@@ -30,7 +30,7 @@ materials = MaterialManager(canonical_private_material_root).load(attempt_id)
 
 An explicit `manifests=` override is a **trusted, previously reviewed catalog**, not an auto-trust interface. All three products, complete GUI expectations, pinned SHA-256, signer identities and review sources remain mandatory. A changed catalog cannot load old attempt records.
 
-Only the existing tested tuple `Darwin / arm64 / macOS 26.6.2 / macos-26.6.2` is enabled, with fixed native `hdiutil`, `diskutil`, `ditto`, `xattr`, `lipo`, `codesign`, and `spctl` required. Unknown OS versions, Intel/Rosetta processes and different disk schemas fail closed. Tool presence is not a successful signature or mount assessment: real operations must still pass their existing validators. Extending this allowlist requires separately reviewed native/schema evidence.
+Apple Silicon hosts running **macOS 26.6.2 or newer** (`Darwin / arm64 / >=26.6.2 / macos-26.6.2`) are enabled, with fixed native `hdiutil`, `diskutil`, `ditto`, `xattr`, `lipo`, `codesign`, and `spctl` required. Older macOS versions, unknown OS version strings, Intel/Rosetta processes and different disk schemas fail closed. Tool presence is not a successful signature or mount assessment: real operations must still pass their existing validators. Extending the disk schema allowlist requires separately reviewed native/schema evidence.
 
 ## Durable trust boundary
 

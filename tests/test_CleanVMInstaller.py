@@ -15,8 +15,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "CleanVMInstaller.swift").read_text(encoding="utf-8")
 
 
-@unittest.skipUnless((platform.system(), platform.machine(), platform.mac_ver()[0]) ==
-                     ("Darwin", "arm64", "26.6.2"), "Reviewed Apple Silicon test host required")
+_HOST_MACOS = host_tools._parse_macos_version(platform.mac_ver()[0])
+
+
+@unittest.skipUnless(platform.system() == "Darwin" and platform.machine() == "arm64"
+                     and _HOST_MACOS is not None and _HOST_MACOS >= host_tools.MIN_HOST_MACOS,
+                     "Apple Silicon macOS 14.0+ test host required")
 class CleanVMInstallerReadOnlyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

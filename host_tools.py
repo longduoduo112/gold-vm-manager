@@ -263,11 +263,26 @@ def _tool(argv, timeout=120, build_directory=None):
     return result
 
 
+MIN_HOST_MACOS = (14, 0, 0)
+
+
+def _parse_macos_version(raw):
+    if not isinstance(raw, str) or not re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}', raw):
+        return None
+    parts = [int(part) for part in raw.split('.')]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
 def source_prerequisites():
     """Read-only checks; no installs, global packages, host profiles or keychains."""
     _need(sys.version_info >= (3, 9), 'python39-required')
-    _need((platform.system(), platform.machine(), platform.mac_ver()[0])
-          == ('Darwin', 'arm64', '26.6.2'), 'unsupported-host-platform')
+    mac_version = platform.mac_ver()[0]
+    parsed_version = _parse_macos_version(mac_version)
+    _need(platform.system() == 'Darwin' and platform.machine() == 'arm64'
+          and parsed_version is not None and parsed_version >= MIN_HOST_MACOS,
+          'unsupported-host-platform')
     developer = _tool(['/usr/bin/xcode-select', '-p']).stdout.decode('utf-8').strip()
     _path(developer)
     _tool(['/usr/bin/python3', '-I', '-c', 'import sys; sys.exit(0 if sys.version_info >= (3,9) else 1)'])
@@ -277,7 +292,7 @@ def source_prerequisites():
     # trusted tool-selected SDK, never caller-supplied artifact/output paths.
     sdk = _path(Path(sdk).resolve(strict=True))
     _need(sdk.is_dir(), 'sdk-directory-required')
-    return {'platform': 'Darwin-arm64-26.6.2', 'sdk_path': str(sdk), 'notarized': False}
+    return {'platform': f'Darwin-arm64-{mac_version}', 'sdk_path': str(sdk), 'notarized': False}
 
 
 def verify_local_signature(path, entitlements):

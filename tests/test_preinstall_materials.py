@@ -585,10 +585,14 @@ class CapabilitiesTests(unittest.TestCase):
                 patch.object(m, '_tool_ready', return_value=available):
             return m.capability_report()
 
-    def test_only_explicit_tested_apple_silicon_schema_tuple_is_supported(self):
-        self.assertTrue(self.report()['ready'])
-        for changes in ({'system': 'Linux'}, {'machine': 'x86_64'}, {'version': '26.6.3'},
-                        {'version': '15.0'}, {'schema': 'unknown'}, {'available': False}):
+    def test_only_supported_apple_silicon_2662_and_newer_schema_tuples_are_ready(self):
+        for version in ('26.6.2', '26.6.3', '26.7', '27.0', '27.1.2'):
+            with self.subTest(supported_version=version):
+                self.assertTrue(self.report(version=version)['ready'])
+        for changes in ({'system': 'Linux'}, {'machine': 'x86_64'}, {'version': '26.6.1'},
+                        {'version': '26.5'}, {'version': '15.0'}, {'version': '14.0'},
+                        {'version': '27'}, {'version': 'unknown'},
+                        {'schema': 'unknown'}, {'available': False}):
             with self.subTest(changes=changes):
                 self.assertFalse(self.report(**changes)['ready'])
 
