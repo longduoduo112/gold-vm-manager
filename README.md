@@ -2,7 +2,7 @@
 
 在 Apple Silicon Mac 上，为 Claude Desktop 和 Claude Code 准备一台独立的 Debian 桌面。也可以创建完整的 macOS 虚拟机。每台机器独立配置代理和共享目录，项目目录默认只读。
 
-**[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg) · [English](README.en.md)
+**[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包（v1.7.6）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.6/Gold-VM-Manager-1.7.6-arm64.dmg) · [English](README.en.md)
 
 ![v1.7.5 实机演示：打开 linux-1 的 Debian 桌面，在终端输入 nihao，按空格得到“你好”](docs/media/debian-desktop-v1.7.5.gif)
 
@@ -30,8 +30,8 @@
 | **macOS 虚拟机一键预装** | **macOS 26.6.2 及以上**（匹配固定的 26.6.2 恢复镜像） |
 
 1. **先核对：**Apple Silicon（M1/M2/M3/M4 等）、对应上述版本的 macOS、Apple Command Line Tools 或 Xcode、系统 Python 3.9+ 和 Ruby/Psych。1.5.1 版新建 macOS 磁盘可设 **30–1024 GiB**（整数，默认 50）。选 30 GiB、镜像和虚拟盘在同一卷时，复用镜像需 **42 GiB** 可用空间，下载或重新导入则需 **62 GiB**。30 GiB 盘后续的应用与系统更新空间较紧。旧版 1.5.0 要求最低 50 GiB、至少 82 GiB 可用空间。
-2. **macOS 26.6.2 及以上**用户可直接下载 [v1.7.5 安装包](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/Gold-VM-Manager-1.7.5-arm64.dmg)，打开 DMG，将 App 拷到“应用程序”后打开。升级时若提示本机服务未就绪，请在现有任务结束后重新启动 Mac，再打开新版。
-3. **macOS 14.0–26.6.1** 用户在新版 DMG 发布前，请从 `main` 分支下载最新源码并运行 `./Install.command` 本地构建（新版源码构建的 App 最低系统要求已放宽至 `macOS 14.0`）。此版使用本地临时签名，未经 Apple 公证，源码安装详见[源码安装指南](SOURCE_INSTALL.md)。
+2. **macOS 14.0 及以上**用户可直接下载 [v1.7.6 安装包](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.6/Gold-VM-Manager-1.7.6-arm64.dmg)，打开 DMG，将 App 拷到“应用程序”后打开。升级时若提示本机服务未就绪，请在现有任务结束后重新启动 Mac，再打开新版。
+3. 此版使用本地临时签名，未经 Apple 公证。如需从源码安装，请参阅[源码安装指南](SOURCE_INSTALL.md)。
 
 Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应用程序”或个人“应用程序”（Homebrew 用户可运行 `brew install --cask tigervnc`）。点「打开桌面」即可自动登录。
 
@@ -39,9 +39,9 @@ Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应�
 
 ## 下载并填写 YAML（宿主 Mac）
 
-**想让 AI 帮你填？** 下载[多协议 YAML 空模板](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/clash.template.yaml)、[完整 Trojan 填写示例](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/clash.example.yaml)和[给 AI 的提示词](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.5/AI-fill-prompt.txt)。把两个公开样例和脱敏节点参数交给 AI，拿到草稿后，在本机替换密码、UUID 等占位符，保存为 `clash.local.yaml`。在 Debian 卡片的「设置代理节点」里粘贴文件绝对路径，点「检查并保存」。示例地址只用于演示。
+**想让 AI 帮你填？** 下载[多协议 YAML 空模板](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.6/clash.template.yaml)、[完整 Trojan 填写示例](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.6/clash.example.yaml)和[给 AI 的提示词](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.6/AI-fill-prompt.txt)。把两个公开样例和脱敏节点参数交给 AI，拿到草稿后，在本机替换密码、UUID 等占位符，保存为 `clash.local.yaml`。在 Debian 卡片的「设置代理节点」里粘贴文件绝对路径，点「检查并保存」。示例地址只用于演示。
 
-1. **下载。** 在管理器点「新建 VM 及预装软件 → 下载 YAML 填写模板」，或打开 [GitHub 模板](examples/vpn/clash.yaml)，点右上角 **Download raw file（下载原始文件）**。[也可直接打开原始 YAML](https://raw.githubusercontent.com/wbw20000/gold-vm-manager/v1.7.5/examples/vpn/clash.yaml)；如果浏览器显示文本而没下载，按 `⌘S`。把文件存到仓库之外，命名为 `clash.local.yaml`，不要带 `.txt` 后缀。
+1. **下载。** 在管理器点「新建 VM 及预装软件 → 下载 YAML 填写模板」，或打开 [GitHub 模板](examples/vpn/clash.yaml)，点右上角 **Download raw file（下载原始文件）**。[也可直接打开原始 YAML](https://raw.githubusercontent.com/wbw20000/gold-vm-manager/v1.7.6/examples/vpn/clash.yaml)；如果浏览器显示文本而没下载，按 `⌘S`。把文件存到仓库之外，命名为 `clash.local.yaml`，不要带 `.txt` 后缀。
 2. **选协议。** 用纯文本编辑器打开文件，把 `proxies: []` 改为 `proxies:`。找到与你的节点协议一致的一组示例，只删除**那一组**每行开头的 `# `，保留剩下的空格缩进。不要把订阅链接粘进 `server`。
 3. **填节点服务商给你的值。** 例如 Trojan TLS/TCP 填好后的**格式**如下。`server` 是节点公网地址，`port` 是整数端口，`password` 是节点密码，`sni` 是服务商指定的 TLS 域名；以下全是占位值，不能直接连接。VLESS、TUIC 等请填模板里对应协议的字段，不要照搬 Trojan 密码栏。
 
