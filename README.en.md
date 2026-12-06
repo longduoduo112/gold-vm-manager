@@ -1,8 +1,20 @@
 # Gold VM Manager
 
+[![Latest Release](https://img.shields.io/github/v/release/wbw20000/gold-vm-manager?label=release&color=0969da)](https://github.com/wbw20000/gold-vm-manager/releases/latest)
+[![Release Downloads](https://img.shields.io/github/downloads/wbw20000/gold-vm-manager/total?label=downloads&color=16a34a)](https://github.com/wbw20000/gold-vm-manager/releases)
+[![Daily Pulls](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fwbw20000%2Fgold-vm-manager%2Fstats%2Fbadge-clones-en.json)](https://github.com/wbw20000/gold-vm-manager/releases)
+[![GitHub Stars](https://img.shields.io/github/stars/wbw20000/gold-vm-manager?label=stars&color=eab308)](https://github.com/wbw20000/gold-vm-manager/stargazers)
+
 Give Claude Desktop and Claude Code their own Debian desktop on an Apple Silicon Mac, or create a full macOS VM. Configure proxy access and shared folders per machine. Project folders are read-only by default.
 
 **[Install Gold VM Manager](#install-the-manager-host-mac)** · [Download for macOS (v1.7.7)](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.7/Gold-VM-Manager-1.7.7-arm64.dmg) · [简体中文](README.md)
+
+<a href="https://github.com/wbw20000/gold-vm-manager/releases">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/wbw20000/gold-vm-manager/stats/daily-trend-en-dark.svg">
+    <img alt="14-Day Daily Pulls &amp; Release Downloads" src="https://raw.githubusercontent.com/wbw20000/gold-vm-manager/stats/daily-trend-en-light.svg" width="820">
+  </picture>
+</a>
 
 ![v1.7.5 in action: open the linux-1 Debian desktop, type nihao in the terminal and press Space to enter 你好](docs/media/debian-desktop-v1.7.5.gif)
 

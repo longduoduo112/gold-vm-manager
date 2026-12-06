@@ -1,8 +1,20 @@
 # Gold VM Manager
 
+[![最新版本](https://img.shields.io/github/v/release/wbw20000/gold-vm-manager?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=0969da)](https://github.com/wbw20000/gold-vm-manager/releases/latest)
+[![Release 下载](https://img.shields.io/github/downloads/wbw20000/gold-vm-manager/total?label=Release%20%E4%B8%8B%E8%BD%BD&color=16a34a)](https://github.com/wbw20000/gold-vm-manager/releases)
+[![每日拉取](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fwbw20000%2Fgold-vm-manager%2Fstats%2Fbadge-clones-zh.json)](https://github.com/wbw20000/gold-vm-manager/releases)
+[![GitHub Stars](https://img.shields.io/github/stars/wbw20000/gold-vm-manager?label=Stars&color=eab308)](https://github.com/wbw20000/gold-vm-manager/stargazers)
+
 在 Apple Silicon Mac 上，为 Claude Desktop 和 Claude Code 准备一台独立的 Debian 桌面。也可以创建完整的 macOS 虚拟机。每台机器独立配置代理和共享目录，项目目录默认只读。
 
 **[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包（v1.7.7）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.7/Gold-VM-Manager-1.7.7-arm64.dmg) · [English](README.en.md)
+
+<a href="https://github.com/wbw20000/gold-vm-manager/releases">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/wbw20000/gold-vm-manager/stats/daily-trend-zh-dark.svg">
+    <img alt="近 14 天每日拉取与 Release 下载趋势" src="https://raw.githubusercontent.com/wbw20000/gold-vm-manager/stats/daily-trend-zh-light.svg" width="820">
+  </picture>
+</a>
 
 ![v1.7.5 实机演示：打开 linux-1 的 Debian 桌面，在终端输入 nihao，按空格得到“你好”](docs/media/debian-desktop-v1.7.5.gif)
 
