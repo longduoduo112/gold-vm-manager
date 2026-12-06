@@ -7,7 +7,7 @@
 
 在 Apple Silicon Mac 上，为 Claude Desktop 和 Claude Code 准备一台独立的 Debian 桌面。也可以创建完整的 macOS 虚拟机。每台机器独立配置代理和共享目录，项目目录默认只读。
 
-**[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包（v1.7.7）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.7/Gold-VM-Manager-1.7.7-arm64.dmg) · [English](README.en.md)
+**[开始安装](#安装管理器宿主-mac)** · [下载 macOS 安装包（v1.7.7）](https://github.com/wbw20000/gold-vm-manager/releases/download/v1.7.7/Gold-VM-Manager-1.7.7-arm64.dmg) · [通用“会蹬模型” Skill（一键复制）](skills/ai-driving-rhythm/README.md) · [English](README.en.md)
 
 <a href="https://github.com/wbw20000/gold-vm-manager/releases">
   <picture>
@@ -143,6 +143,10 @@ Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应�
 **没有「彻底重建…」但想从头来？** 走右上角 **新建 VM 及预装软件**，用不同名称创建。先验证新机可以使用，再决定是否备份并删除旧机，不必先冒险删盘。
 
 [遇到问题？空间不足 / 设置助理转圈 / Clash 提示临时路径](docs/first-run-troubleshooting.md) · [完整设置指南](ONE_CLICK_PREINSTALL.md) · [隐私与安全](SECURITY.md)
+
+## 附赠工具：通用“会蹬模型” AI 编程节奏 Skill（小白零门槛）
+
+新开项目时，不想每次都被 AI 越改越乱、也不想换个模型就“退化”？可以直接下载或复制本仓库内置的跨模型通用 Skill：**[`skills/ai-driving-rhythm/SKILL.md`](skills/ai-driving-rhythm/SKILL.md)**（[10 秒上手说明](skills/ai-driving-rhythm/README.md)）。通吃 Claude Code、Codex、Antigravity、Cursor、DeepSeek Harness，让大模型自动遵守“先出白话计划再动手 → 修 Bug 先找根因不贴补丁 → 交付给硬证据 → 聊乱写交接条 → 沉淀通用 `AGENTS.md`”五条硬节奏。
 
 ## 作者使用记录
 
