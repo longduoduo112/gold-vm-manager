@@ -140,6 +140,6 @@ Debian 桌面使用 TigerVNC。首次使用请将 TigerVNC.app 安装到“应�
 
 ## 微信交流群
 
-**[加入 Glod_VM 交流群 4](https://weixin.qq.com/g/AQYAAPf4RetqvfmC_PFeoetvISRRU4Y-B1BZlwG-dyrykaI4CneEduPdU73JP6Kr)** · 用微信扫一扫；手机上可长按识别。二维码注明 12 月 8 日前有效。
+**[加入 Glod_VM 交流群 4](https://weixin.qq.com/g/AQYAAHJd5IUyiYtgprB_iQn9FaE-vjlI0f2zC4TpH5F7nSa1PRmIroDGMKhdzUjo)** · 用微信扫一扫；手机上可长按识别。二维码注明 12 月 13 日前有效。
 
 <a href="docs/media/wechat-group.png?raw=true"><img src="docs/media/wechat-group.png" width="300" alt="Glod_VM 交流群 4 二维码，点开放大"></a>

@@ -156,6 +156,6 @@ Use this to expose an existing project folder, **not** to install the four apps.
 
 ## WeChat group
 
-**[Join Glod_VM WeChat group 4](https://weixin.qq.com/g/AQYAAPf4RetqvfmC_PFeoetvISRRU4Y-B1BZlwG-dyrykaI4CneEduPdU73JP6Kr)** · Scan with WeChat, or long-press the code in WeChat on mobile. The QR code is marked valid before December 8.
+**[Join Glod_VM WeChat group 4](https://weixin.qq.com/g/AQYAAHJd5IUyiYtgprB_iQn9FaE-vjlI0f2zC4TpH5F7nSa1PRmIroDGMKhdzUjo)** · Scan with WeChat, or long-press the code in WeChat on mobile. The QR code is marked valid before December 13.
 
 <a href="docs/media/wechat-group.png?raw=true"><img src="docs/media/wechat-group.png" width="300" alt="Glod_VM WeChat group 4 QR code; click to enlarge"></a>
